@@ -39,6 +39,7 @@ program test_render
     call build(list, t_cpu, l_cpu)
     call cpu_render(cpu, list)
     call check_cpu_pixels()
+    call check_band_seams()
 
     call get_environment_variable("FORTGFX_REQUIRE_GPU", need)
     if (gpu_open_offscreen(gpu, W, H)) then
@@ -166,6 +167,37 @@ contains
             112.0, 50.0, 112.0], [2, 4]), reshape([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], &
             [2, 4]), [1.0, 1.0, 1.0, 0.8])
     end subroutine build
+
+    subroutine check_band_seams()
+        !! Frames are drawn in bands of rows. Moving the content down by 13 rows
+        !! puts other rows at the band edges and must only move the pixels.
+        type(gfx_list_t) :: a, b
+        type(gfx_cpu_t) :: ca, cb
+        integer :: ta, tb
+        ta = cpu_texture_create(ca, 4, 4)
+        call cpu_texture_update(ca, ta, 0, 0, tex)
+        tb = cpu_texture_create(cb, 4, 4)
+        call cpu_texture_update(cb, tb, 0, 0, tex)
+        call seams(a, ta, 0)
+        call seams(b, tb, 13)
+        call cpu_render(ca, a)
+        call cpu_render(cb, b)
+        call check(all(ca%rgba(:, :, 1:100) == cb%rgba(:, :, 14:113)), &
+            "drawing in bands only moves pixels with the content")
+    end subroutine check_band_seams
+
+    subroutine seams(l, texture, dy)
+        type(gfx_list_t), intent(inout) :: l
+        integer, intent(in) :: texture, dy
+        real :: y
+        y = real(dy)
+        call gfx_list_reset(l, 64, 100 + dy, [0.75, 0.75, 0.75, 1.0])
+        call gfx_add_shape(l, [0, 0, 64, 100 + dy], [4.0, 20.0 + y, 40.0, 50.0], &
+            [1.0, 1.0, 1.0, 0.6], [0.1, 0.4, 0.8, 1.0], [6.0, 2.0, 0.0, 0.0])
+        call gfx_add_quad(l, [0, 0, 64, 100 + dy], texture, .true., reshape([20.0, 25.0 + y, &
+            60.0, 25.0 + y, 60.0, 90.0 + y, 20.0, 90.0 + y], [2, 4]), &
+            reshape([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], [2, 4]), [1.0, 1.0, 1.0, 0.8])
+    end subroutine seams
 
     subroutine check_cpu_pixels()
         ! Background, a plain fill, the border of the rounded box, the checker.

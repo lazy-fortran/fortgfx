@@ -29,6 +29,9 @@ module fortgfx_cpu
         type(cpu_layer_t), allocatable :: layers(:)
     end type gfx_cpu_t
 
+    ! Rows per band: each band is drawn by one thread, all batches in order.
+    integer, parameter :: BAND_ROWS = 32
+
 contains
 
     ! --- resources ----------------------------------------------------------------
@@ -104,7 +107,7 @@ contains
     subroutine cpu_render(r, list)
         type(gfx_cpu_t), intent(inout) :: r
         type(gfx_list_t), intent(in) :: list
-        integer :: b, k, c
+        integer :: band
         if (r%width /= list%width .or. r%height /= list%height .or. &
             .not. allocated(r%rgba)) then
             if (allocated(r%rgba)) deallocate (r%rgba)
@@ -112,32 +115,52 @@ contains
             r%height = list%height
             allocate (r%rgba(4, r%width, r%height))
         end if
+        ! Bands own disjoint rows, so they are drawn in parallel and each pixel
+        ! still receives its fragments in list order.
+        !$omp parallel do schedule(dynamic)
+        do band = 0, (r%height - 1) / BAND_ROWS
+            call render_band(r, list, band * BAND_ROWS, &
+                min(r%height, (band + 1) * BAND_ROWS) - 1)
+        end do
+        !$omp end parallel do
+    end subroutine cpu_render
+
+    subroutine render_band(r, list, row0, row1)
+        !! The whole list, drawn into rows row0..row1 only.
+        type(gfx_cpu_t), intent(inout) :: r
+        type(gfx_list_t), intent(in) :: list
+        integer, intent(in) :: row0, row1
+        integer :: b, k, c, clip(4), top, bottom
         do c = 1, 4
-            r%rgba(c, :, :) = unorm(list%clear(c))
+            r%rgba(c, :, row0 + 1:row1 + 1) = unorm(list%clear(c))
         end do
         do b = 1, list%nbatches
             associate (bt => list%batches(b))
                 if (bt%count <= 0 .or. bt%clip(3) <= 0 .or. bt%clip(4) <= 0) cycle
+                top = max(bt%clip(2), row0)
+                bottom = min(bt%clip(2) + bt%clip(4) - 1, row1)
+                if (bottom < top) cycle
+                clip = [bt%clip(1), top, bt%clip(3), bottom - top + 1]
                 select case (bt%kind)
                 case (GFX_SHAPES)
                     do k = bt%first + 1, bt%first + bt%count
-                        call draw_shape(r, list%shapes(:, k), bt%clip, bt%view)
+                        call draw_shape(r, list%shapes(:, k), clip, bt%view)
                     end do
                 case (GFX_LAYER)
                     if (.not. allocated(r%layers)) cycle
                     if (bt%layer > size(r%layers)) cycle
                     do k = 1, min(bt%count, r%layers(bt%layer)%count)
-                        call draw_shape(r, r%layers(bt%layer)%shapes(:, k), bt%clip, bt%view)
+                        call draw_shape(r, r%layers(bt%layer)%shapes(:, k), clip, bt%view)
                     end do
                 case (GFX_TEXTURED)
                     do k = bt%first + 1, bt%first + bt%count, 3
                         call draw_triangle(r, list, list%idx(k:k + 2), bt%texture, bt%linear, &
-                            bt%clip)
+                            clip)
                     end do
                 end select
             end associate
         end do
-    end subroutine cpu_render
+    end subroutine render_band
 
     subroutine draw_shape(r, s, clip, view)
         !! shape.vert's quad and shape.frag's coverage, per pixel.
