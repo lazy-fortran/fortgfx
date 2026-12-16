@@ -130,9 +130,13 @@ contains
         type(gfx_cpu_t), intent(inout) :: r
         type(gfx_list_t), intent(in) :: list
         integer, intent(in) :: row0, row1
-        integer :: b, k, c, clip(4), top, bottom
-        do c = 1, 4
-            r%rgba(c, :, row0 + 1:row1 + 1) = unorm(list%clear(c))
+        integer :: b, k, x, y, clip(4), top, bottom
+        integer(int8) :: clear_q(4)
+        clear_q = unorm(list%clear)
+        do y = row0 + 1, row1 + 1
+            do x = 1, r%width
+                r%rgba(:, x, y) = clear_q
+            end do
         end do
         do b = 1, list%nbatches
             associate (bt => list%batches(b))
@@ -153,9 +157,18 @@ contains
                         call draw_shape(r, r%layers(bt%layer)%shapes(:, k), clip, bt%view)
                     end do
                 case (GFX_TEXTURED)
-                    do k = bt%first + 1, bt%first + bt%count, 3
+                    k = bt%first + 1
+                    do while (k <= bt%first + bt%count)
+                        if (k + 5 <= bt%first + bt%count) then
+                            if (try_draw_quad(r, list, list%idx(k:k + 5), bt%texture, bt%linear, &
+                                clip)) then
+                                k = k + 6
+                                cycle
+                            end if
+                        end if
                         call draw_triangle(r, list, list%idx(k:k + 2), bt%texture, bt%linear, &
                             clip)
+                        k = k + 3
                     end do
                 end select
             end associate
@@ -169,7 +182,7 @@ contains
         integer, intent(in) :: clip(4)
         real :: geo(4), fill(4), stroke(4), p(4), lo(2), hi(2), a(2), bb(2), c(2), d, rad
         real :: xf(4), extra(4)
-        integer :: kind, x0, x1, y0, y1, x, y, k
+        integer :: kind, x0, x1, y0, y1, x, y
         integer(int8) :: q(4)
         real :: px(2), out(4)
         geo = s(1:4)
@@ -203,18 +216,29 @@ contains
             hi = c + 0.5 * d + 1.0
         end select
         ! Pixels whose centres lie in [lo, hi), inside the clip and the target.
-        x0 = max(int(ceiling(lo(1) - 0.5)), clip(1), 0)
-        x1 = min(int(ceiling(hi(1) - 0.5)) - 1, clip(1) + clip(3) - 1, r%width - 1)
         y0 = max(int(ceiling(lo(2) - 0.5)), clip(2), 0)
         y1 = min(int(ceiling(hi(2) - 0.5)) - 1, clip(2) + clip(4) - 1, r%height - 1)
-        ! An opaque plain rectangle blends to exactly its own colour, so its
-        ! pixels take that colour without shading and blending each one.
-        if (kind == GFX_RECT .and. p(4) <= 0.5 .and. p(1) <= 0.0 .and. p(2) <= 0.0 .and. &
-            fill(4) >= 1.0) then
-            q = unorm(premul(fill, 1.0))
+        if (y0 > y1) return
+        x0 = max(int(ceiling(lo(1) - 0.5)), clip(1), 0)
+        x1 = min(int(ceiling(hi(1) - 0.5)) - 1, clip(1) + clip(3) - 1, r%width - 1)
+        if (x0 > x1) return
+        ! A plain rectangle has uniform colour across its interior, so opaque ones
+        ! write directly and translucent ones premultiply once outside the loop.
+        if (kind == GFX_RECT .and. p(4) <= 0.5 .and. p(1) <= 0.0 .and. p(2) <= 0.0) then
+            if (fill(4) <= 0.0) return
+            if (fill(4) >= 1.0) then
+                q = unorm(premul(fill, 1.0))
+                do y = y0 + 1, y1 + 1
+                    do x = x0 + 1, x1 + 1
+                        r%rgba(:, x, y) = q
+                    end do
+                end do
+                return
+            end if
+            out = premul(fill, 1.0)
             do y = y0, y1
-                do k = 1, 4
-                    r%rgba(k, x0 + 1:x1 + 1, y + 1) = q(k)
+                do x = x0, x1
+                    call blend(r, x, y, out)
                 end do
             end do
             return
@@ -287,6 +311,152 @@ contains
         clamp01 = max(0.0, min(1.0, v))
     end function clamp01
 
+    logical function try_draw_quad(r, list, qidx, texture, linear, clip) result(handled)
+        !! Fast path for axis-aligned textured quads (glyphs and images),
+        !! matching draw_triangle's top-left rule, sampling, and blending while
+        !! rejecting out-of-band quads and transparent texels without work.
+        type(gfx_cpu_t), intent(inout) :: r
+        type(gfx_list_t), intent(in) :: list
+        integer(c_int32_t), intent(in) :: qidx(6)
+        integer, intent(in) :: texture, clip(4)
+        logical, intent(in) :: linear
+        real, parameter :: INV255 = 1.0 / 255.0
+        integer :: i0, i1, i2, i3, ix0, ix1, iy0, iy1, x, y, tw, th, ti, tj, ta
+        integer :: ti0, ti1, tj0, tj1, a00, a10, a01, a11
+        real :: x0, y0, x1, y1, u0, v0, u1, v1, du, dv, col(4), a, inv_a, src(4), dst(4)
+        real :: u_base, v_base, fx, fy, tx, ty, w00, w10, w01, w11, tcol(4)
+        integer(int8) :: tb(4), b00(4), b10(4), b01(4), b11(4), solid_q(4)
+        logical :: opaque_col
+
+        handled = .false.
+        if (qidx(1) /= qidx(4) .or. qidx(3) /= qidx(5)) return
+        i0 = qidx(1) + 1
+        i1 = qidx(2) + 1
+        i2 = qidx(3) + 1
+        i3 = qidx(6) + 1
+        x0 = list%verts(1, i0)
+        y0 = list%verts(2, i0)
+        x1 = list%verts(1, i2)
+        y1 = list%verts(2, i2)
+        if (x1 <= x0 .or. y1 <= y0) return
+        if (list%verts(2, i1) /= y0 .or. list%verts(1, i1) /= x1 .or. &
+            list%verts(1, i3) /= x0 .or. list%verts(2, i3) /= y1) return
+        u0 = list%verts(3, i0)
+        v0 = list%verts(4, i0)
+        u1 = list%verts(3, i2)
+        v1 = list%verts(4, i2)
+        if (list%verts(4, i1) /= v0 .or. list%verts(3, i1) /= u1 .or. &
+            list%verts(3, i3) /= u0 .or. list%verts(4, i3) /= v1) return
+        if (.not. allocated(r%textures)) return
+        if (texture < 1 .or. texture > size(r%textures)) return
+        tw = r%textures(texture)%width
+        th = r%textures(texture)%height
+        if (tw <= 0 .or. th <= 0) return
+
+        handled = .true.
+        iy0 = max(int(ceiling(y0 - 0.5)), clip(2), 0)
+        iy1 = min(int(ceiling(y1 - 0.5)) - 1, clip(2) + clip(4) - 1, r%height - 1)
+        if (iy0 > iy1) return
+        ix0 = max(int(ceiling(x0 - 0.5)), clip(1), 0)
+        ix1 = min(int(ceiling(x1 - 0.5)) - 1, clip(1) + clip(3) - 1, r%width - 1)
+        if (ix0 > ix1) return
+
+        col = list%verts(5:8, i0)
+        if (col(4) <= 0.0) return
+        opaque_col = col(4) >= 1.0
+        if (opaque_col) solid_q = unorm([col(1:3), 1.0])
+        u_base = u0 * real(tw)
+        v_base = v0 * real(th)
+        du = (u1 - u0) * real(tw) / (x1 - x0)
+        dv = (v1 - v0) * real(th) / (y1 - y0)
+
+        associate (tex => r%textures(texture)%rgba)
+            if (.not. linear) then
+                do y = iy0, iy1
+                    tj = min(th - 1, max(0, int(floor(v_base + (real(y) + 0.5 - y0) * dv)))) + 1
+                    do x = ix0, ix1
+                        ti = min(tw - 1, max(0, int(floor(u_base + (real(x) + 0.5 - x0) * du)))) + 1
+                        tb = tex(:, ti, tj)
+                        ta = iand(int(tb(4)), 255)
+                        if (ta == 0) cycle
+                        if (tb(1) == -1_int8 .and. tb(2) == -1_int8 .and. tb(3) == -1_int8) then
+                            if (ta == 255 .and. opaque_col) then
+                                r%rgba(:, x + 1, y + 1) = solid_q
+                                cycle
+                            end if
+                            a = col(4) * (real(ta) * INV255)
+                            src(1:3) = col(1:3) * a
+                            src(4) = a
+                        else
+                            a = col(4) * (real(ta) * INV255)
+                            src(1:3) = col(1:3) * (real(iand(int(tb(1:3)), 255)) * INV255) * a
+                            src(4) = a
+                        end if
+                        if (a >= 1.0) then
+                            r%rgba(:, x + 1, y + 1) = unorm(src)
+                        else
+                            inv_a = 1.0 - a
+                            dst = real(iand(int(r%rgba(:, x + 1, y + 1)), 255)) * INV255
+                            r%rgba(:, x + 1, y + 1) = unorm(src + dst * inv_a)
+                        end if
+                    end do
+                end do
+            else
+                do y = iy0, iy1
+                    fy = v_base + (real(y) + 0.5 - y0) * dv - 0.5
+                    tj0 = int(floor(fy))
+                    ty = fy - real(tj0)
+                    tj1 = min(th - 1, max(0, tj0 + 1)) + 1
+                    tj0 = min(th - 1, max(0, tj0)) + 1
+                    do x = ix0, ix1
+                        fx = u_base + (real(x) + 0.5 - x0) * du - 0.5
+                        ti0 = int(floor(fx))
+                        tx = fx - real(ti0)
+                        ti1 = min(tw - 1, max(0, ti0 + 1)) + 1
+                        ti0 = min(tw - 1, max(0, ti0)) + 1
+                        b00 = tex(:, ti0, tj0)
+                        b10 = tex(:, ti1, tj0)
+                        b01 = tex(:, ti0, tj1)
+                        b11 = tex(:, ti1, tj1)
+                        a00 = iand(int(b00(4)), 255)
+                        a10 = iand(int(b10(4)), 255)
+                        a01 = iand(int(b01(4)), 255)
+                        a11 = iand(int(b11(4)), 255)
+                        if (a00 + a10 + a01 + a11 == 0) cycle
+                        w00 = (1.0 - tx) * (1.0 - ty)
+                        w10 = tx * (1.0 - ty)
+                        w01 = (1.0 - tx) * ty
+                        w11 = tx * ty
+                        a = col(4) * (w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11) * INV255
+                        if (b00(1) == -1_int8 .and. b10(1) == -1_int8 .and. &
+                            b01(1) == -1_int8 .and. b11(1) == -1_int8 .and. &
+                            b00(2) == -1_int8 .and. b10(2) == -1_int8 .and. &
+                            b01(2) == -1_int8 .and. b11(2) == -1_int8 .and. &
+                            b00(3) == -1_int8 .and. b10(3) == -1_int8 .and. &
+                            b01(3) == -1_int8 .and. b11(3) == -1_int8) then
+                            src(1:3) = col(1:3) * a
+                            src(4) = a
+                        else
+                            tcol(1:3) = (w00 * real(iand(int(b00(1:3)), 255)) + &
+                                w10 * real(iand(int(b10(1:3)), 255)) + &
+                                w01 * real(iand(int(b01(1:3)), 255)) + &
+                                w11 * real(iand(int(b11(1:3)), 255))) * INV255
+                            src(1:3) = col(1:3) * tcol(1:3) * a
+                            src(4) = a
+                        end if
+                        if (a >= 1.0) then
+                            r%rgba(:, x + 1, y + 1) = unorm(src)
+                        else
+                            inv_a = 1.0 - a
+                            dst = real(iand(int(r%rgba(:, x + 1, y + 1)), 255)) * INV255
+                            r%rgba(:, x + 1, y + 1) = unorm(src + dst * inv_a)
+                        end if
+                    end do
+                end do
+            end if
+        end associate
+    end function try_draw_quad
+
     subroutine draw_triangle(r, list, tri, texture, linear, clip)
         !! textured.frag over one triangle: colour times texel, premultiplied.
         type(gfx_cpu_t), intent(inout) :: r
@@ -300,13 +470,15 @@ contains
             v(:, k) = list%verts(1:2, tri(k) + 1)
             uv(:, k) = list%verts(3:4, tri(k) + 1)
         end do
+        y0 = max(int(ceiling(minval(v(2, :)) - 0.5)), clip(2), 0)
+        y1 = min(int(ceiling(maxval(v(2, :)) - 0.5)) - 1, clip(2) + clip(4) - 1, r%height - 1)
+        if (y0 > y1) return
+        x0 = max(int(ceiling(minval(v(1, :)) - 0.5)), clip(1), 0)
+        x1 = min(int(ceiling(maxval(v(1, :)) - 0.5)) - 1, clip(1) + clip(3) - 1, r%width - 1)
+        if (x0 > x1) return
         col = list%verts(5:8, tri(1) + 1)
         area = edge(v(:, 1), v(:, 2), v(:, 3))
         if (area == 0.0) return
-        x0 = max(int(ceiling(minval(v(1, :)) - 0.5)), clip(1), 0)
-        x1 = min(int(ceiling(maxval(v(1, :)) - 0.5)) - 1, clip(1) + clip(3) - 1, r%width - 1)
-        y0 = max(int(ceiling(minval(v(2, :)) - 0.5)), clip(2), 0)
-        y1 = min(int(ceiling(maxval(v(2, :)) - 0.5)) - 1, clip(2) + clip(4) - 1, r%height - 1)
         do y = y0, y1
             do x = x0, x1
                 px = [x + 0.5, y + 0.5]
