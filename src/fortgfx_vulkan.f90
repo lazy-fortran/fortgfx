@@ -18,7 +18,8 @@ module fortgfx_vulkan
         ST_COMMAND_POOL_CREATE_INFO = 39, ST_COMMAND_BUFFER_ALLOCATE_INFO = 40, &
         ST_COMMAND_BUFFER_BEGIN_INFO = 42, ST_IMAGE_MEMORY_BARRIER = 45, &
         ST_SWAPCHAIN_CREATE_INFO_KHR = 1000001000, ST_PRESENT_INFO_KHR = 1000001001, &
-        ST_XCB_SURFACE_CREATE_INFO_KHR = 1000005000, ST_RENDERING_INFO = 1000044000, &
+        ST_XCB_SURFACE_CREATE_INFO_KHR = 1000005000, ST_METAL_SURFACE_CREATE_INFO_EXT = 1000217000, &
+        ST_RENDERING_INFO = 1000044000, &
         ST_RENDERING_ATTACHMENT_INFO = 1000044001, &
         ST_PIPELINE_RENDERING_CREATE_INFO = 1000044002, &
         ST_DYNAMIC_RENDERING_FEATURES = 1000044003
@@ -60,6 +61,12 @@ module fortgfx_vulkan
         integer(c_int32_t) :: flags = 0
         type(c_ptr) :: connection = c_null_ptr
         integer(c_int32_t) :: window = 0
+    end type
+    type, bind(C) :: VkMetalSurfaceCreateInfoEXT
+        integer(c_int) :: s_type = ST_METAL_SURFACE_CREATE_INFO_EXT
+        type(c_ptr) :: next = c_null_ptr
+        integer(c_int32_t) :: flags = 0
+        type(c_ptr) :: layer = c_null_ptr
     end type
     type, bind(C) :: VkQueueFamilyProperties
         integer(c_int32_t) :: flags = 0, count = 0, timestamp_bits = 0, granularity(3) = 0
@@ -451,6 +458,12 @@ module fortgfx_vulkan
             type(VkXcbSurfaceCreateInfoKHR), intent(in) :: info
             integer(c_int64_t), intent(out) :: surface
         end function
+        integer(c_int) function fn_create_metal_surface(instance, info, alloc, surface) bind(C)
+            import
+            type(c_ptr), value :: instance, alloc
+            type(VkMetalSurfaceCreateInfoEXT), intent(in) :: info
+            integer(c_int64_t), intent(out) :: surface
+        end function
         integer(c_int) function fn_enumerate(handle, count, items) bind(C)
             import
             type(c_ptr), value :: handle, items
@@ -806,9 +819,13 @@ contains
 #ifdef _WIN32
         lib = dlopen("vulkan-1.dll" // c_null_char, 2_c_int)
 #elif defined(__APPLE__)
-        ! Native AppKit presentation uses the CPU scene renderer.
-        vk_open_loader = .false.
-        return
+        ! The Khronos loader with MoltenVK (Homebrew's vulkan-loader and
+        ! molten-vk, or the LunarG SDK), else MoltenVK alone.
+        lib = dlopen("libvulkan.1.dylib" // c_null_char, 2_c_int)
+        if (.not. c_associated(lib)) lib = dlopen("/opt/homebrew/lib/libvulkan.1.dylib" // c_null_char, 2_c_int)
+        if (.not. c_associated(lib)) lib = dlopen("/usr/local/lib/libvulkan.1.dylib" // c_null_char, 2_c_int)
+        if (.not. c_associated(lib)) lib = dlopen("libMoltenVK.dylib" // c_null_char, 2_c_int)
+        if (.not. c_associated(lib)) lib = dlopen("/opt/homebrew/lib/libMoltenVK.dylib" // c_null_char, 2_c_int)
 #else
         lib = dlopen("libvulkan.so.1" // c_null_char, 2_c_int)
 #endif

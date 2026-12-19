@@ -13,7 +13,7 @@ module fortgfx_gpu
         textured_frag_spv
     implicit none
     private
-    public :: gfx_gpu_t, gpu_open_window, gpu_open_offscreen, gpu_close, gpu_resize, &
+    public :: gfx_gpu_t, gpu_open_window, gpu_open_metal, gpu_open_offscreen, gpu_close, gpu_resize, &
         gpu_render, gpu_read, gpu_texture_create, gpu_texture_update, gpu_texture_release, &
         gpu_layer_set, gpu_layer_release, gpu_device_name
 
@@ -58,6 +58,9 @@ module fortgfx_gpu
 
     type :: gfx_gpu_t
         logical :: active = .false., window = .false.
+        !! A window that shows what lies under it where nothing is drawn (the
+        !! macOS window's own controls and material).
+        logical :: see_through = .false.
         type(c_ptr) :: instance = c_null_ptr, physical = c_null_ptr, device = c_null_ptr, &
             queue = c_null_ptr
         integer(c_int32_t) :: family = 0
@@ -102,7 +105,7 @@ contains
         type(VkXcbSurfaceCreateInfoKHR) :: info
         ok = .false.
         g%window = .true.
-        if (.not. create_instance(g, .true.)) return
+        if (.not. create_instance(g, .true., .false.)) return
         info%connection = connection
         info%window = window
         if (vkCreateXcbSurfaceKHR(g%instance, info, c_null_ptr, g%surface) /= VK_SUCCESS) return
@@ -115,6 +118,30 @@ contains
         g%active = ok
     end function gpu_open_window
 
+    logical function gpu_open_metal(g, layer, width, height) result(ok)
+        !! Draw into a CAMetalLayer (macOS) through MoltenVK, see-through where
+        !! the frame's background is.
+        type(gfx_gpu_t), intent(out) :: g
+        type(c_ptr), intent(in) :: layer
+        integer, intent(in) :: width, height
+        type(VkMetalSurfaceCreateInfoEXT) :: info
+        ok = .false.
+        g%window = .true.
+        g%see_through = .true.
+        if (.not. c_associated(layer)) return
+        if (.not. create_instance(g, .true., .true.)) return
+        if (.not. associated(vkCreateMetalSurfaceEXT)) return
+        info%layer = layer
+        if (vkCreateMetalSurfaceEXT(g%instance, info, c_null_ptr, g%surface) /= VK_SUCCESS) return
+        if (.not. create_device(g)) return
+        g%format = surface_format(g)
+        if (.not. create_common(g)) return
+        g%width = width
+        g%height = height
+        ok = create_swapchain(g)
+        g%active = ok
+    end function gpu_open_metal
+
     logical function gpu_open_offscreen(g, width, height) result(ok)
         !! Draw into an RGBA8 image of width x height, read back with gpu_read.
         type(gfx_gpu_t), intent(out) :: g
@@ -122,7 +149,7 @@ contains
         ok = .false.
         g%window = .false.
         g%format = FMT_RGBA8
-        if (.not. create_instance(g, .false.)) return
+        if (.not. create_instance(g, .false., .false.)) return
         if (.not. create_device(g)) return
         if (.not. create_common(g)) return
         g%width = width
@@ -138,27 +165,47 @@ contains
         if (allocated(g%device_name)) name = g%device_name
     end function gpu_device_name
 
-    logical function create_instance(g, surface) result(ok)
+    logical function create_instance(g, surface, metal) result(ok)
+        !! An instance for Vulkan 1.3 with the surface extensions of an X11
+        !! window or, with `metal`, a CAMetalLayer. On macOS the loader lists
+        !! MoltenVK only when asked for portability drivers.
         type(gfx_gpu_t), intent(inout) :: g
-        logical, intent(in) :: surface
+        logical, intent(in) :: surface, metal
         type(VkApplicationInfo), target :: app
         type(VkInstanceCreateInfo) :: info
-        character(len=15, kind=c_char), target :: e1
-        character(len=19, kind=c_char), target :: e2
-        type(c_ptr), target :: names(2)
+        character(len=32, kind=c_char), target :: ext(3)
+        type(c_ptr), target :: names(3)
+        integer :: n, k
         ok = vk_load_global()
         if (.not. ok) return
         app%api_version = ishft(1, 22) + ishft(3, 12)
         info%app_info = c_loc(app)
+        n = 0
         if (surface) then
-            e1 = "VK_KHR_surface" // c_null_char
-            e2 = "VK_KHR_xcb_surface" // c_null_char
-            names = [c_loc(e1), c_loc(e2)]
-            info%extension_count = 2
-            info%extensions = c_loc(names)
+            call add("VK_KHR_surface")
+            if (metal) then
+                call add("VK_EXT_metal_surface")
+            else
+                call add("VK_KHR_xcb_surface")
+            end if
         end if
+#ifdef __APPLE__
+        call add("VK_KHR_portability_enumeration")
+        info%flags = 1 ! VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+#endif
+        do k = 1, n
+            names(k) = c_loc(ext(k))
+        end do
+        info%extension_count = n
+        if (n > 0) info%extensions = c_loc(names)
         ok = vkCreateInstance(info, c_null_ptr, g%instance) == VK_SUCCESS
         if (ok) call vk_load_instance(g%instance)
+    contains
+        subroutine add(name)
+            character(*), intent(in) :: name
+            n = n + 1
+            ext(n) = name // c_null_char
+        end subroutine add
     end function create_instance
 
     logical function create_device(g) result(ok)
@@ -170,8 +217,8 @@ contains
         type(VkDynamicRenderingFeatures), target :: dyn
         type(VkDeviceCreateInfo) :: info
         real(c_float), target :: priority
-        character(len=17, kind=c_char), target :: e1
-        type(c_ptr), target :: names(1)
+        character(len=26, kind=c_char), target :: e1, e2
+        type(c_ptr), target :: names(2)
         integer(c_int32_t) :: n, nf, supported
         integer :: d, f
         ok = .false.
@@ -210,10 +257,17 @@ contains
         info%queue_infos = c_loc(qinfo)
         if (g%window) then
             e1 = "VK_KHR_swapchain" // c_null_char
-            names = [c_loc(e1)]
+            names(1) = c_loc(e1)
             info%extension_count = 1
             info%extensions = c_loc(names)
         end if
+#ifdef __APPLE__
+        ! MoltenVK is a portability driver, which must be enabled as one.
+        e2 = "VK_KHR_portability_subset" // c_null_char
+        names(info%extension_count + 1) = c_loc(e2)
+        info%extension_count = info%extension_count + 1
+        info%extensions = c_loc(names)
+#endif
         ok = vkCreateDevice(g%physical, info, c_null_ptr, g%device) == VK_SUCCESS
         if (ok) call vkGetDeviceQueue(g%device, g%family, 0_c_int32_t, g%queue)
     end function create_device
@@ -456,6 +510,8 @@ contains
         info%usage = IMG_COLOR
         info%transform = caps%current_transform
         info%composite_alpha = 1
+        ! premultiplied (as the pipelines blend), where the window shows through
+        if (g%see_through .and. iand(caps%composite_alpha, 2) /= 0) info%composite_alpha = 2
         info%present_mode = 2 ! FIFO
         info%old_swapchain = g%swapchain
         if (vkCreateSwapchainKHR(g%device, info, c_null_ptr, g%swapchain) /= VK_SUCCESS) return
