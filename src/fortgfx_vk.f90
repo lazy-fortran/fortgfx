@@ -13,6 +13,7 @@ module fortgfx_vk
     procedure(fn_create_device), pointer :: vkCreateDevice => null()
     procedure(fn_get_queue), pointer :: vkGetDeviceQueue => null()
     procedure(fn_create_xcb_surface), pointer :: vkCreateXcbSurfaceKHR => null()
+    procedure(fn_create_metal_surface), pointer :: vkCreateMetalSurfaceEXT => null()
     procedure(fn_surface_caps), pointer :: vkGetPhysicalDeviceSurfaceCapabilitiesKHR => null()
     procedure(fn_surface_list), pointer :: vkGetPhysicalDeviceSurfaceFormatsKHR => null()
     procedure(fn_create_swapchain), pointer :: vkCreateSwapchainKHR => null()
@@ -101,6 +102,8 @@ contains
         call c_f_procpointer(vk_proc(instance, "vkCreateDevice"), vkCreateDevice)
         call c_f_procpointer(vk_proc(instance, "vkGetDeviceQueue"), vkGetDeviceQueue)
         call c_f_procpointer(vkGetInstanceProcAddr(instance, "vkCreateXcbSurfaceKHR" // c_null_char), vkCreateXcbSurfaceKHR)
+        call c_f_procpointer(vkGetInstanceProcAddr(instance, "vkCreateMetalSurfaceEXT" // c_null_char), &
+            vkCreateMetalSurfaceEXT)
         call c_f_procpointer(vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR" // c_null_char), vkGetPhysicalDeviceSurfaceCapabilitiesKHR)
         call c_f_procpointer(vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceFormatsKHR" // c_null_char), vkGetPhysicalDeviceSurfaceFormatsKHR)
         call c_f_procpointer(vkGetInstanceProcAddr(instance, "vkCreateSwapchainKHR" // c_null_char), vkCreateSwapchainKHR)
