@@ -92,6 +92,16 @@ module fortgfx_gpu
 
     character(len=*, kind=c_char), parameter :: MAIN = "main" // c_null_char
 
+    interface
+        ! Pixels go to mapped GPU memory in one block copy: element by
+        ! element, a large image takes seconds.
+        type(c_ptr) function c_memcpy(dst, src, n) bind(c, name="memcpy")
+            import :: c_ptr, c_size_t
+            type(c_ptr), value :: dst, src
+            integer(c_size_t), value :: n
+        end function c_memcpy
+    end interface
+
 contains
 
     ! --- opening ----------------------------------------------------------------------
@@ -758,7 +768,6 @@ contains
         integer(int8), pointer :: dst(:)
         type(upload_t), allocatable :: grown(:)
         type(gpu_buffer_t) :: bigger
-        integer(int8), pointer :: old(:), new(:)
         if (id < 1 .or. id > size(g%textures)) return
         if (g%textures(id)%width == 0) return
         bytes = int(size(rgba), c_int64_t)
@@ -773,15 +782,19 @@ contains
             if (.not. make_buffer(g, bigger, max(2 * g%staging%size, offset + bytes, &
                 4194304_c_int64_t), BUF_TRANSFER_SRC)) return
             if (g%staging_used > 0) then
-                call c_f_pointer(g%staging%mapped, old, [g%staging_used])
-                call c_f_pointer(bigger%mapped, new, [g%staging_used])
-                new = old
+                if (.not. c_associated(c_memcpy(bigger%mapped, g%staging%mapped, &
+                    int(g%staging_used, c_size_t)))) continue
             end if
             call free_buffer(g, g%staging)
             g%staging = bigger
         end if
         call c_f_pointer(g%staging%mapped, dst, [offset + bytes])
-        dst(offset + 1:offset + bytes) = reshape(rgba, [bytes])
+        if (is_contiguous(rgba)) then
+            if (.not. c_associated(c_memcpy(c_loc(dst(offset + 1)), c_loc(rgba), &
+                int(bytes, c_size_t)))) continue
+        else
+            dst(offset + 1:offset + bytes) = reshape(rgba, [bytes])
+        end if
         g%staging_used = offset + bytes
         if (g%nuploads == size(g%uploads)) then
             allocate (grown(2 * size(g%uploads)))
