@@ -5,7 +5,7 @@ module fortgfx_gpu
     !! buffers, textured triangles come from a vertex and an index buffer; the
     !! shaders are those of the CPU renderer's rules.
     use iso_c_binding
-    use iso_fortran_env, only: int8, int64
+    use iso_fortran_env, only: int8
     use fortgfx_vulkan
     use fortgfx_vk
     use fortgfx_list
