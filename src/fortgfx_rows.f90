@@ -15,6 +15,7 @@ module fortgfx_rows
     integer(int64), parameter :: LOW4 = int(z'00FF00FF00FF00FF', int64)
     integer(int64), parameter :: HALF4 = int(z'0080008000800080', int64)
     integer(int32), parameter :: WHITE = int(z'00FFFFFF', int32)
+    integer(int32), parameter :: OPAQUE = not(WHITE)
 
     type :: tint_t
         !! A colour that multiplies texels.
@@ -108,44 +109,53 @@ contains
     pure subroutine row_texels(n, d, s, tint)
         !! Texels with straight colour, times the tint, over the pixels. A white
         !! texel is the coverage of a letter and takes the colour of the tint.
+        !! Nothing depends on a pixel but its value, so that all are done the
+        !! same way, several at once.
         integer, intent(in) :: n
         integer(int32), intent(inout) :: d(n)
         integer(int32), intent(in) :: s(n)
         type(tint_t), intent(in) :: tint
-        integer(int64) :: a, b, k, ca, cb
-        integer(int32) :: colour
+        integer(int32) :: colour, common
         integer :: i, alpha
         colour = tint%premultiplied
         alpha = tint%straight(4)
-        ca = iand(int(colour, int64), LOW)
-        cb = iand(ishft(int(colour, int64), -8), LOW)
+        if (tint%plain) then
+            do i = 1, n
+                d(i) = over(times(ior(s(i), OPAQUE), share(alpha_of(s(i)) * alpha)), d(i))
+            end do
+            return
+        end if
+        common = WHITE
         do i = 1, n
-            k = iand(ishft(s(i), -24), 255)
-            if (k == 0) cycle
-            if (iand(s(i), WHITE) == WHITE) then
-                if (k == 255 .and. alpha == 255) then
-                    d(i) = colour
-                    cycle
-                end if
-                a = ca * k + HALF
-                b = cb * k + HALF
-            else if (tint%plain) then
-                if (alpha /= 255) k = share(int(k) * alpha)
-                if (k == 255) then
-                    d(i) = s(i)
-                    cycle
-                end if
-                a = iand(int(s(i), int64), LOW) * k + HALF
-                b = ior(iand(ishft(int(s(i), int64), -8), 255_int64), int(z'FF0000', int64)) * k + HALF
-            else
-                d(i) = over(tinted(s(i), tint), d(i))
-                cycle
-            end if
-            a = iand(ishft(a + iand(ishft(a, -8), LOW), -8), LOW)
-            b = iand(ishft(b + iand(ishft(b, -8), LOW), -8), LOW)
-            d(i) = over(ior(int(a, int32), ishft(int(b, int32), 8)), d(i))
+            common = iand(common, s(i))
         end do
+        if (common == WHITE) then
+            do i = 1, n
+                d(i) = over(times(colour, alpha_of(s(i))), d(i))
+            end do
+        else
+            do i = 1, n
+                d(i) = over(merge(times(colour, alpha_of(s(i))), tinted(s(i), tint), iand(s(i), WHITE) == WHITE), d(i))
+            end do
+        end if
     end subroutine row_texels
+
+    pure integer function alpha_of(p)
+        integer(int32), intent(in) :: p
+        alpha_of = iand(ishft(p, -24), 255)
+    end function alpha_of
+
+    pure integer(int32) function times(colour, k) result(p)
+        !! Each channel times k / 255, rounded.
+        integer(int32), intent(in) :: colour
+        integer, intent(in) :: k
+        integer(int64) :: a, b
+        a = iand(int(colour, int64), LOW) * k + HALF
+        b = iand(ishft(int(colour, int64), -8), LOW) * k + HALF
+        a = iand(ishft(a + iand(ishft(a, -8), LOW), -8), LOW)
+        b = iand(ishft(b + iand(ishft(b, -8), LOW), -8), LOW)
+        p = ior(int(a, int32), ishft(int(b, int32), 8))
+    end function times
 
     pure integer(int32) function tinted(s, tint) result(p)
         !! Texel times tint, each channel by its own factor, premultiplied.
