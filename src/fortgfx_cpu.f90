@@ -130,14 +130,8 @@ contains
         type(gfx_cpu_t), intent(inout) :: r
         type(gfx_list_t), intent(in) :: list
         integer, intent(in) :: row0, row1
-        integer :: b, k, x, y, clip(4), top, bottom
-        integer(int8) :: clear_q(4)
-        clear_q = unorm(list%clear)
-        do y = row0 + 1, row1 + 1
-            do x = 1, r%width
-                r%rgba(:, x, y) = clear_q
-            end do
-        end do
+        integer :: b, k, clip(4), top, bottom
+        call fill_area(r, unorm(list%clear), 0, r%width - 1, row0, row1)
         do b = 1, list%nbatches
             associate (bt => list%batches(b))
                 if (bt%count <= 0 .or. bt%clip(3) <= 0 .or. bt%clip(4) <= 0) cycle
@@ -175,6 +169,30 @@ contains
         end do
     end subroutine render_band
 
+    subroutine fill_area(r, q, x0, x1, y0, y1)
+        !! One colour. Only the first row is written pixel by pixel, since a
+        !! copy of a row costs far less.
+        type(gfx_cpu_t), intent(inout) :: r
+        integer(int8), intent(in) :: q(4)
+        integer, intent(in) :: x0, x1, y0, y1
+        integer :: x, y
+        if (x0 > x1 .or. y0 > y1) return
+        do x = x0 + 1, x1 + 1
+            r%rgba(:, x, y0 + 1) = q
+        end do
+        do y = y0 + 2, y1 + 1
+            call copy_row(4 * (x1 - x0 + 1), r%rgba(:, x0 + 1:x1 + 1, y0 + 1), &
+                r%rgba(:, x0 + 1:x1 + 1, y))
+        end do
+    end subroutine fill_area
+
+    pure subroutine copy_row(n, from, to)
+        integer, intent(in) :: n
+        integer(int8), intent(in) :: from(n)
+        integer(int8), intent(out) :: to(n)
+        to = from
+    end subroutine copy_row
+
     subroutine draw_shape(r, s, clip, view)
         !! shape.vert's quad and shape.frag's coverage, per pixel.
         type(gfx_cpu_t), intent(inout) :: r
@@ -183,7 +201,6 @@ contains
         real :: geo(4), fill(4), stroke(4), p(4), lo(2), hi(2), a(2), bb(2), c(2), d, rad
         real :: xf(4), extra(4)
         integer :: kind, x0, x1, y0, y1, x, y
-        integer(int8) :: q(4)
         real :: px(2), out(4)
         geo = s(1:4)
         fill = s(5:8)
@@ -227,12 +244,7 @@ contains
         if (kind == GFX_RECT .and. p(4) <= 0.5 .and. p(1) <= 0.0 .and. p(2) <= 0.0) then
             if (fill(4) <= 0.0) return
             if (fill(4) >= 1.0) then
-                q = unorm(premul(fill, 1.0))
-                do y = y0 + 1, y1 + 1
-                    do x = x0 + 1, x1 + 1
-                        r%rgba(:, x, y) = q
-                    end do
-                end do
+                call fill_area(r, unorm(premul(fill, 1.0)), x0, x1, y0, y1)
                 return
             end if
             out = premul(fill, 1.0)
