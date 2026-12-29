@@ -1158,8 +1158,11 @@ contains
         real, intent(in) :: corner(2), first(2), step(2)
         integer(int32) :: line(area(2) - area(1) + 1)
         integer :: left(area(2) - area(1) + 1), right(area(2) - area(1) + 1), part(area(2) - area(1) + 1)
+        integer(int32) :: texel(area(2) - area(1) + 1, 2, 0:1) ! left and right one of each pixel in two rows
+        integer :: held(0:1) ! these rows
         integer :: i, n, y, top, bottom, down, w, h
         n = size(line)
+        held = 0
         w = size(tex, 1)
         h = size(tex, 2)
         do i = 1, n
@@ -1168,7 +1171,9 @@ contains
         do y = area(3), area(4)
             call neighbours(first(2) + (y + 0.5 - corner(2)) * step(2), h, linear, top, bottom, down)
             if (linear) then
-                call mix_row(n, line, tex(:, top), tex(:, bottom), left, right, part, down)
+                call fetch(top)
+                call fetch(bottom)
+                call mix_row(n, line, texel(:, :, slot(top)), texel(:, :, slot(bottom)), part, down)
             else
                 do i = 1, n
                     line(i) = tex(left(i), top)
@@ -1176,6 +1181,24 @@ contains
             end if
             call row_texels(n, frame(area(1) + 1:area(2) + 1, y + 1), line, tint)
         end do
+    contains
+        pure integer function slot(row)          ! neighbouring rows have different ones
+            integer, intent(in) :: row
+            slot = iand(row, 1)
+        end function slot
+
+        subroutine fetch(row)
+            !! A row of texels serves several rows of pixels, so it is read once.
+            integer, intent(in) :: row
+            integer :: i, k
+            k = slot(row)
+            if (held(k) == row) return
+            held(k) = row
+            do i = 1, n
+                texel(i, 1, k) = tex(left(i), row)
+                texel(i, 2, k) = tex(right(i), row)
+            end do
+        end subroutine fetch
     end subroutine paint_samples
 
     pure subroutine neighbours(at, n, linear, a, b, part)
@@ -1197,23 +1220,17 @@ contains
         a = min(n - 1, max(0, a)) + 1
     end subroutine neighbours
 
-    pure subroutine mix_row(n, line, upper, lower, left, right, part, down)
-        integer, intent(in) :: n, left(n), right(n), part(n), down
+    pure subroutine mix_row(n, line, upper, lower, part, down)
+        !! Four texels for each pixel, beside each other and in two rows.
+        integer, intent(in) :: n, part(n), down
         integer(int32), intent(out) :: line(n)
-        integer(int32), intent(in) :: upper(:), lower(:)
+        integer(int32), intent(in) :: upper(n, 2), lower(n, 2)
         integer(int64), parameter :: LOW = int(z'00FF00FF', int64), HALF = int(z'00800080', int64)
         integer(int64) :: t(4), w(4), a, b
         integer :: i
         do i = 1, n
-            t(1) = upper(left(i))
-            t(2) = upper(right(i))
-            t(3) = lower(left(i))
-            t(4) = lower(right(i))
-            if (t(1) == t(2) .and. t(1) == t(3) .and. t(1) == t(4)) then
-                line(i) = upper(left(i))
-                cycle
-            end if
-            w(4) = (part(i) * down + 128) / 256
+            t = [upper(i, 1), upper(i, 2), lower(i, 1), lower(i, 2)]
+            w(4) = ishft(part(i) * down + 128, -8)
             w(3) = down - w(4)
             w(2) = part(i) - w(4)
             w(1) = 256 - part(i) - w(3)
