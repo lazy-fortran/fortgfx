@@ -456,8 +456,8 @@ contains
     end function whole_tiles
 
     subroutine add_to_tiles(r, area, opaque, clip, own)
-        !! Adds the newest item. The clip counts where its edge crosses the
-        !! tile. What an opaque item covers wholly no longer counts there.
+        !! Adds the newest item. What an opaque item covers wholly no longer
+        !! counts there.
         type(gfx_cpu_t), intent(inout) :: r
         integer, intent(in) :: area(4), opaque(4), clip(4)
         integer(int64), intent(in) :: own
@@ -480,6 +480,18 @@ contains
                 call add(r%sums(tx + 1, ty + 1), own)
             end do
         end do
+        call add_edges(r, area, clip)
+    end subroutine add_to_tiles
+
+    subroutine add_edges(r, area, clip)
+        !! The clip counts in the tiles that its edges cross.
+        type(gfx_cpu_t), intent(inout) :: r
+        integer, intent(in) :: area(4), clip(4)
+        integer :: tx, ty, x0, x1, y0, y1, columns(2), rows(2)
+        x0 = area(1) / TILE
+        x1 = area(2) / TILE
+        y0 = area(3) / TILE
+        y1 = area(4) / TILE
         columns = whole_tiles(max(clip(1), 0), min(clip(1) + clip(3), r%width) - 1, r%width)
         rows = whole_tiles(max(clip(2), 0), min(clip(2) + clip(4), r%height) - 1, r%height)
         if (x0 >= columns(1) .and. x1 <= columns(2) .and. y0 >= rows(1) .and. y1 <= rows(2)) return
@@ -489,7 +501,7 @@ contains
                 call add_clip(r%sums(tx + 1, ty + 1), clip, tx, ty)
             end do
         end do
-    end subroutine add_to_tiles
+    end subroutine add_edges
 
     subroutine cover_tile(r, tx, ty)
         type(gfx_cpu_t), intent(inout) :: r
@@ -561,30 +573,35 @@ contains
         integer(int64), intent(in) :: own
         real(c_float), intent(in) :: box(4), uv(4)
         logical, intent(in) :: is_plain ! no tint
-        integer :: tx, ty, a, b, columns(2), rows(2), inner_columns(2), inner_rows(2)
-        logical :: is_opaque
+        integer :: tx, ty, a, b, rows(2), inner_columns(2), inner_rows(2)
+        integer :: columns(2, area(1) / TILE:area(2) / TILE)
+        integer(int64) :: total
+        do tx = area(1) / TILE, area(2) / TILE
+            columns(:, tx) = texel_tiles(max(area(1), tx * TILE), min(area(2), (tx + 1) * TILE - 1), &
+                box(1), box(3), uv(1), uv(3), r%textures(id)%width)
+        end do
         inner_columns = whole_tiles(area(1), area(2), r%width)
         inner_rows = whole_tiles(area(3), area(4), r%height)
         do ty = area(3) / TILE, area(4) / TILE
             rows = texel_tiles(max(area(3), ty * TILE), min(area(4), (ty + 1) * TILE - 1), &
                 box(2), box(4), uv(2), uv(4), r%textures(id)%height)
             do tx = area(1) / TILE, area(2) / TILE
-                columns = texel_tiles(max(area(1), tx * TILE), min(area(2), (tx + 1) * TILE - 1), &
-                    box(1), box(3), uv(1), uv(3), r%textures(id)%width)
                 if (is_plain .and. tx >= inner_columns(1) .and. tx <= inner_columns(2) .and. &
                     ty >= inner_rows(1) .and. ty <= inner_rows(2)) then
-                    is_opaque = all(r%textures(id)%opaque(columns(1):columns(2), rows(1):rows(2)))
-                    if (is_opaque) call cover_tile(r, tx, ty)
+                    if (all(r%textures(id)%opaque(columns(1, tx):columns(2, tx), rows(1):rows(2)))) &
+                        call cover_tile(r, tx, ty)
                 end if
-                call add(r%sums(tx + 1, ty + 1), own)
-                call add_clip(r%sums(tx + 1, ty + 1), clip, tx, ty)
+                total = r%sums(tx + 1, ty + 1)
+                call add(total, own)
                 do b = rows(1), rows(2)
-                    do a = columns(1), columns(2)
-                        call add(r%sums(tx + 1, ty + 1), r%textures(id)%version(a, b))
+                    do a = columns(1, tx), columns(2, tx)
+                        call add(total, r%textures(id)%version(a, b))
                     end do
                 end do
+                r%sums(tx + 1, ty + 1) = total
             end do
         end do
+        call add_edges(r, area, clip)
     end subroutine add_picture
 
     ! --- rows of tiles ---------------------------------------------------------------
