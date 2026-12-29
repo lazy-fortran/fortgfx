@@ -16,3 +16,6 @@ export LD_LIBRARY_PATH="$root/env/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export VK_DRIVER_FILES="$root/env/share/vulkan/icd.d/lvp_icd.x86_64.json"
 export FORTGFX_REQUIRE_GPU=1
 fo test "$@"
+if [ -n "${FFC_DIR:-}" ]; then
+    PATH="$FFC_DIR/bin:$PATH" fpm test --compiler "$FFC_DIR/bin/gfortran"
+fi
