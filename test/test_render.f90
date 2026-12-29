@@ -41,6 +41,9 @@ program test_render
     call check_cpu_pixels()
     call check_band_seams()
     call check_own_size()
+    call check_changed_tiles()
+    call check_small_change()
+    call check_moved_clip()
 
     call get_environment_variable("FORTGFX_REQUIRE_GPU", need)
     if (gpu_open_offscreen(gpu, W, H)) then
@@ -77,6 +80,177 @@ contains
         failures = failures + 1
         write (*, '(a)') "FAIL: " // what
     end subroutine check
+
+    subroutine check_changed_tiles()
+        !! 600 frames that differ by some shapes, pictures, clips and texels: a
+        !! renderer that paints what changed has the same pixels as a new one,
+        !! and outside the areas that it names nothing is other than before.
+        integer, parameter :: N = 24
+        type(gfx_cpu_t) :: kept, new
+        type(gfx_list_t) :: l
+        real :: things(10, N), x(10)
+        integer(int8) :: t(4, 70, 50), piece(4, 9, 7)
+        integer(int8), allocatable :: before(:, :, :)
+        integer :: frame, k, wrong, outside, seed_size, tk, tn, at(2)
+        call random_seed(size=seed_size)
+        call random_seed(put=[(4711 + 37 * k, k = 1, seed_size)])
+        call random_number(things)
+        call random_bytes(t)
+        tk = cpu_texture_create(kept, 70, 50)
+        call cpu_texture_update(kept, tk, 0, 0, t)
+        call cpu_layer_set(kept, 1, layer, 3)
+        wrong = 0
+        outside = 0
+        do frame = 1, 600
+            call random_number(x)
+            k = 1 + int(x(8) * N)
+            if (mod(frame, 3) == 0) call random_number(things(:, k))
+            if (mod(frame, 3) > 0) things(1 + int(x(9) * 10), k) = x(10)      ! one number alone
+            if (mod(frame, 4) == 0) then
+                call random_bytes(piece)
+                at = int(x(1:2) * [62, 44])
+                t(:, at(1) + 1:at(1) + 9, at(2) + 1:at(2) + 7) = piece
+                call cpu_texture_update(kept, tk, at(1), at(2), piece)
+            end if
+            if (mod(frame, 100) == 0) call cpu_layer_set(kept, 1, 0.9 * layer, 3 - mod(frame / 100, 2))
+            call scene(l, things, N, tk)
+            if (allocated(kept%rgba)) before = kept%rgba
+            call cpu_render(kept, l)
+            if (allocated(before)) outside = outside + changed_outside(kept, before)
+            new = gfx_cpu_t()
+            tn = cpu_texture_create(new, 70, 50)
+            call cpu_texture_update(new, tn, 0, 0, t)
+            if (frame < 100) call cpu_layer_set(new, 1, layer, 3)
+            if (frame >= 100) call cpu_layer_set(new, 1, 0.9 * layer, 3 - mod(frame / 100, 2))
+            call cpu_render(new, l)
+            wrong = wrong + count(kept%rgba /= new%rgba)
+        end do
+        call check(wrong == 0, "what changed is painted as in a new frame")
+        call check(outside == 0, "the areas hold all that changed")
+    end subroutine check_changed_tiles
+
+    subroutine scene(l, things, n, texture)
+        type(gfx_list_t), intent(inout) :: l
+        integer, intent(in) :: n, texture
+        real, intent(in) :: things(10, n)
+        real :: q(10), corner(2), far(2), uv(4)
+        integer :: k, clip(4)
+        call gfx_list_reset(l, 200, 150, [0.2, 0.4, 0.6, 1.0])
+        do k = 1, n
+            q = things(:, k)
+            clip = [0, 0, 200, 150]
+            if (k > 12) clip = [int(80 * q(7)), int(60 * q(8)), 30 + int(90 * q(9)), 30 + int(70 * q(10))]
+            corner = q(1:2) * [200, 150] - 20.0
+            if (mod(k, 2) == 0) corner = aint(corner)
+            far = corner + 4.0 + 60.0 * q(3:4)
+            select case (mod(k, 6))
+            case (0)
+                call gfx_add_shape(l, clip, [corner, aint(far - corner)], [q(5:7), 1.0], [q(6:8), 1.0], &
+                    [0.0, 0.0, 0.0, 0.0])
+            case (1)
+                call gfx_add_shape(l, clip, [corner, far - corner], [q(5:7), q(8)], [q(6:8), 1.0], &
+                    [6.0 * q(5), 3.0 * q(6), 0.0, 0.0])
+            case (2)
+                call gfx_add_shape(l, clip, [corner, far], [q(5:7), 1.0], [q(6:8), 0.7], &
+                    [0.0, 1.0 + 5.0 * q(5), 1.0, 0.0])
+            case (3)
+                call gfx_add_shape(l, clip, [corner, 40.0 * q(3), 0.0], [q(5:7), 0.8], [q(5:7), 0.8], &
+                    [0.0, 0.0, 2.0, 0.0])
+            case (4)
+                uv = [0.0, 0.0, 1.0, 1.0]
+                if (q(5) > 0.5) uv = [0.6 * q(6), 0.6 * q(7), 0.6 * q(6) + 0.3, 0.6 * q(7) + 0.4]
+                if (q(5) > 0.8) far = corner + [70.0, 50.0]
+                call gfx_add_quad(l, clip, texture, q(8) > 0.5, reshape([corner, far(1), corner(2), far, &
+                    corner(1), far(2)], [2, 4]), reshape([uv(1:2), uv(3), uv(2), uv(3:4), uv(1), uv(4)], &
+                    [2, 4]), [1.0, 1.0, 1.0, merge(1.0, q(6), q(7) > 0.5)])
+            case (5)                                                    ! turned
+                call gfx_add_quad(l, clip, texture, .true., reshape([corner, far(1), corner(2) + 9.0, far, &
+                    corner(1) - 7.0, far(2)], [2, 4]), reshape([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], &
+                    [2, 4]), [q(5:7), 1.0])
+            end select
+        end do
+        call gfx_add_layer(l, [100, 60, 80, 70], 1, 2, real([200.0, 150.0, 0.0, 0.0, 1.0, &
+            100.0 + 9.0 * things(1, 1), 60.0, 1.0, 0.0, 1.0, 0.0, 0.0], c_float))
+    end subroutine scene
+
+    subroutine check_moved_clip()
+        !! Each edge of a clip moves by one pixel, within a tile.
+        type(gfx_cpu_t) :: r
+        type(gfx_list_t) :: l
+        integer :: k, clip(4), x, y
+        logical :: ok
+        ok = .true.
+        do k = 0, 4
+            clip = [40, 41, 60, 61]
+            if (k > 0) clip(k) = clip(k) + 1
+            call gfx_list_reset(l, 160, 120, [0.0, 0.0, 0.0, 1.0])
+            call gfx_add_shape(l, clip, [0.0, 0.0, 160.0, 120.0], [1.0, 1.0, 1.0, 1.0], &
+                [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0])
+            call cpu_render(r, l)
+            do y = 0, 119
+                do x = 0, 159
+                    ok = ok .and. ((r%rgba(1, x + 1, y + 1) /= 0_int8) .eqv. (x >= clip(1) .and. &
+                        x < clip(1) + clip(3) .and. y >= clip(2) .and. y < clip(2) + clip(4)))
+                end do
+            end do
+        end do
+        call check(ok, "each edge of a clip")
+    end subroutine check_moved_clip
+
+    integer function changed_outside(r, before) result(n)
+        type(gfx_cpu_t), intent(in) :: r
+        integer(int8), intent(in) :: before(:, :, :)
+        logical :: inside(size(before, 2), size(before, 3))
+        integer :: k
+        inside = .false.
+        do k = 1, r%nareas
+            associate (a => r%areas(:, k))
+                inside(a(1) + 1:a(1) + a(3), a(2) + 1:a(2) + a(4)) = .true.
+            end associate
+        end do
+        n = count(any(before /= r%rgba, dim=1) .and. .not. inside)
+    end function changed_outside
+
+    subroutine random_bytes(b)
+        integer(int8), intent(out) :: b(:, :, :)
+        real :: x(size(b, 1), size(b, 2), size(b, 3))
+        call random_number(x)
+        b = int(int(256 * x) - 128, int8)
+        where (x < 0.3) b = -1_int8
+    end subroutine random_bytes
+
+    subroutine check_small_change()
+        !! A letter more, the same picture again and one other texel paint a few
+        !! tiles, and the same frame again none.
+        type(gfx_cpu_t) :: r
+        type(gfx_list_t) :: l
+        integer(int8) :: t(4, 640, 480)
+        integer :: id, k
+        t = -1_int8
+        id = cpu_texture_create(r, 640, 480)
+        do k = 1, 5
+            if (k == 4) t(1, 300, 200) = 0_int8
+            call cpu_texture_update(r, id, 0, 0, t)
+            call gfx_list_reset(l, 800, 600, [0.0, 0.0, 0.0, 1.0])
+            call gfx_add_quad(l, [0, 0, 800, 600], id, .false., reshape([10.0, 10.0, 650.0, 10.0, 650.0, &
+                490.0, 10.0, 490.0], [2, 4]), reshape([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], [2, 4]), &
+                [1.0, 1.0, 1.0, 1.0])
+            if (k >= 3) call gfx_add_shape(l, [0, 0, 800, 600], [700.0, 550.0, 8.0, 14.0], &
+                [1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0])
+            call cpu_render(r, l)
+            select case (k)
+            case (1)
+                call check(sum(r%areas(3, :r%nareas) * r%areas(4, :r%nareas)) == 800 * 600, "first frame whole")
+            case (2, 5)
+                call check(r%nareas == 0, "same frame again")
+            case (3)
+                call check(sum(r%areas(3, :r%nareas) * r%areas(4, :r%nareas)) <= 2048, "one shape more")
+            case (4)
+                call check(sum(r%areas(3, :r%nareas) * r%areas(4, :r%nareas)) <= 4096, "one other texel")
+                call check(all(r%rgba(1:3, 310, 210) == [0_int8, -1_int8, -1_int8]), "the other texel is there")
+            end select
+        end do
+    end subroutine check_small_change
 
     subroutine check_uploads_between_frames()
         !! Texture uploads made right after a frame is submitted, while the GPU
