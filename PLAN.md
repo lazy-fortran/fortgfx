@@ -1,0 +1,57 @@
+# Plan of fortgfx
+
+The best picture for the least work: on the processor first, since every computer has one, then on the GPU by the same rules.
+[Rules for data in memory](https://github.com/lazy-fortran/.github/blob/main/DATA.md) apply.
+
+## Destination
+
+A window moved at 1920 x 1080 costs less than 3 ms of one core of a Ryzen 9 5950X with ffc, and a step of `test_speed` never gets slower without a stated reason.
+For equal pictures the painter reaches the speed of [Blend2D](https://blend2d.com) and [Vello CPU](https://github.com/linebender/vello), measured, not claimed.
+
+## State, December 2026
+
+One picture of 1920 x 1080, one core of a Ryzen 9 5950X, milliseconds:
+
+| Work | ffc | gfortran `-O2` | gfortran `-O3`, AVX2 | flang `-O3`, AVX2 |
+|---|---:|---:|---:|---:|
+| opaque area | 1.9 | 0.2 | 0.2 | 0.3 |
+| translucent area | 227 | 30 | 28 | 19 |
+| rounded rectangle over all | 1493 | 64 | 41 | 365 |
+| opaque picture in its own size | 1.8 | 3.0 | 6.0 | 4.0 |
+| translucent picture in its own size | 313 | 38 | 33 | 27 |
+| picture scaled smoothly | 623 | 61 | 39 | 85 |
+| **possible:** translucent area, four channels in one integer | **5.9** | **1.8** | **0.8** | **0.5** |
+
+## Steps
+
+- [ ] **G1 Rows of integers.** All painting ends in five loops over a row: one colour, translucent colour, colour through coverage, pixels over pixels, copy. Four channels stand in one 64-bit integer, rounded
+      exactly as division by 255. Rounded rectangles, lines and discs compute coverage only at their edges. Done when each case above is at least five times faster with ffc, none is slower with gfortran, and CPU
+      and GPU agree as before.
+- [ ] **G2 Elements in tiles.** Boxes of all elements as arrays of their own, element numbers sorted into rows of tiles, memory of the last picture used again. A tile starts with the last opaque element that covers it
+      wholly, and what lies below does not count as a change. Done when 1,000 hidden shapes cost less than a tenth of 1,000 visible ones.
+- [ ] **G3 Scrolling.** Tiles whose content only moved are copied. As in [tinybrowser](https://github.com/tinybrowser-dev/tinybrowser/pull/937). Done when scrolling a page by one line repaints
+      only the new line.
+- [ ] **G4 Letters.** A run has font, colour, clip and start, a letter has number and position in 8 bytes. Shapes with 1 byte per pixel in a cache with four horizontal positions between pixels. Contrast corrected for dark
+      and bright text. Terminals keep whole pixels.
+- [ ] **G5 The list as a format.** Fixed widths, no addresses, pictures and letters by hash, parts with numbers, so that common memory and [network](https://github.com/lazy-fortran/fortos/blob/main/design/REMOTE.md)
+      carry the same bytes. A checker with limits, tested with damaged lists. Before D5 of FortOS.
+- [ ] **G6 Vector instructions.** The five loops with SSE2 on every x86-64 processor and AVX2 where `cpuid` reports it, produced by [fortback](https://github.com/lazy-fortran/fortback/blob/main/PLAN.md), not written by hand.
+- [ ] **G7 Several cores.** Threads that wait between pictures, one row of tiles at a time. On FortOS after its threads.
+- [ ] **G8 Comparison** with Blend2D and Vello CPU on the same lists: window, terminal, page, map with 50,000 points.
+- [ ] **G9 GPU** in the same order of steps, for FortOS after its GPU queue.
+
+## Precision
+
+| Value | Bits | Largest error |
+|---|---|---|
+| colour and coverage | 8 | half a level for each blend |
+| position between two texels | 8 | one level |
+| letter position between pixels | 2 | an eighth of a pixel |
+
+## Origin of methods
+
+Each method names a publication that is at least 20 years old, or is our own. Code comes only from sources whose licence allows it, with its notice.
+
+## Tests
+
+`test_render` compares with exact pixels and with the GPU. `test_speed` measures the table above and compares each loop with a simple reference that computes one channel at a time.
