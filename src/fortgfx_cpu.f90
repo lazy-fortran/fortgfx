@@ -327,6 +327,7 @@ contains
         real :: u_base, v_base, fx, fy, tx, ty, w00, w10, w01, w11, tcol(4)
         integer(int8) :: tb(4), b00(4), b10(4), b01(4), b11(4), solid_q(4)
         logical :: opaque_col
+        integer :: shift(2)
 
         handled = .false.
         if (qidx(1) /= qidx(4) .or. qidx(3) /= qidx(5)) return
@@ -369,6 +370,14 @@ contains
         v_base = v0 * real(th)
         du = (u1 - u0) * real(tw) / (x1 - x0)
         dv = (v1 - v0) * real(th) / (y1 - y0)
+
+        ! A picture at its own size, one texel for each pixel, needs no sampling.
+        shift = nint([u_base - x0, v_base - y0])
+        if (all(col >= 1.0) .and. all([du, dv] == 1.0) .and. all([u_base - x0, v_base - y0] == real(shift)) .and. &
+            ix0 + shift(1) >= 0 .and. ix1 + shift(1) < tw .and. iy0 + shift(2) >= 0 .and. iy1 + shift(2) < th) then
+            call copy_picture(r, texture, shift, ix0, ix1, iy0, iy1)
+            return
+        end if
 
         associate (tex => r%textures(texture)%rgba)
             if (.not. linear) then
@@ -456,6 +465,30 @@ contains
             end if
         end associate
     end function try_draw_quad
+
+    subroutine copy_picture(r, texture, shift, ix0, ix1, iy0, iy1)
+        !! Texel (x, y) + shift for each pixel, blended where it is translucent.
+        type(gfx_cpu_t), intent(inout) :: r
+        integer, intent(in) :: texture, shift(2), ix0, ix1, iy0, iy1
+        integer :: x, y, tx, ty
+        real :: src(4)
+        associate (tex => r%textures(texture)%rgba)
+            do y = iy0, iy1
+                ty = y + shift(2) + 1
+                if (all(tex(4, ix0 + shift(1) + 1:ix1 + shift(1) + 1, ty) == -1_int8)) then
+                    r%rgba(:, ix0 + 1:ix1 + 1, y + 1) = tex(:, ix0 + shift(1) + 1:ix1 + shift(1) + 1, ty)
+                    cycle
+                end if
+                do x = ix0, ix1
+                    tx = x + shift(1) + 1
+                    if (tex(4, tx, ty) == 0_int8) cycle
+                    src = real(iand(int(tex(:, tx, ty)), 255)) / 255.0
+                    src(1:3) = src(1:3) * src(4)
+                    call blend(r, x, y, src)
+                end do
+            end do
+        end associate
+    end subroutine copy_picture
 
     subroutine draw_triangle(r, list, tri, texture, linear, clip)
         !! textured.frag over one triangle: colour times texel, premultiplied.
