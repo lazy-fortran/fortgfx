@@ -4,8 +4,13 @@ module fortgfx_cpu
     !! functions, premultiplied blending into 8-bit unsigned normalised values
     !! (rounded after each blend), nearest or bilinear sampling clamped to the
     !! edge. It is the fallback without a GPU and the reference of the GPU tests.
+    !!
+    !! Only what changed is painted. For each tile of the frame a sum is formed
+    !! over all that touches it, in order: numbers of the shapes, corners of the
+    !! pictures and versions of the texels behind them. A tile whose sum is that
+    !! of the last frame keeps its pixels.
     use iso_c_binding, only: c_float, c_int32_t
-    use iso_fortran_env, only: int8
+    use iso_fortran_env, only: int8, int64
     use fortgfx_list
     implicit none
     private
@@ -15,10 +20,13 @@ module fortgfx_cpu
     type :: cpu_texture_t
         integer :: width = 0, height = 0
         integer(int8), allocatable :: rgba(:, :, :)
+        integer(int64), allocatable :: version(:, :) ! of each tile of texels
+        integer(int64) :: newest = 0
     end type cpu_texture_t
 
     type :: cpu_layer_t
         integer :: count = 0
+        integer(int64) :: version = 0
         real(c_float), allocatable :: shapes(:, :)
     end type cpu_layer_t
 
@@ -27,10 +35,16 @@ module fortgfx_cpu
         integer(int8), allocatable :: rgba(:, :, :) ! (4, width, height), the frame
         type(cpu_texture_t), allocatable :: textures(:)
         type(cpu_layer_t), allocatable :: layers(:)
+        !! What the last cpu_render changed: x, y, width, height of each part.
+        integer :: nareas = 0
+        integer, allocatable :: areas(:, :)
+        integer(int64), allocatable, private :: sums(:, :)
+        integer(int64), private :: changes = 0 ! of textures and layers, never the same number twice
     end type gfx_cpu_t
 
-    ! Rows per band: each band is drawn by one thread, all batches in order.
-    integer, parameter :: BAND_ROWS = 32
+    ! Pixels of a tile in both directions. Each row of tiles is drawn by one
+    ! thread, all batches in order.
+    integer, parameter :: TILE = 32
 
 contains
 
@@ -59,14 +73,34 @@ contains
         r%textures(id)%height = max(1, height)
         allocate (r%textures(id)%rgba(4, r%textures(id)%width, r%textures(id)%height))
         r%textures(id)%rgba = 0
+        r%changes = r%changes + 1
+        r%textures(id)%newest = r%changes
+        allocate (r%textures(id)%version((r%textures(id)%width - 1) / TILE + 1, &
+            (r%textures(id)%height - 1) / TILE + 1), source=r%changes)
     end function cpu_texture_create
 
     subroutine cpu_texture_update(r, id, x, y, rgba)
-        !! Straight RGBA at (x, y) (from 0) of a texture.
+        !! Straight RGBA at (x, y) (from 0) of a texture. A picture that comes
+        !! again with few changes gets a new version only where it differs.
         type(gfx_cpu_t), intent(inout) :: r
         integer, intent(in) :: id, x, y
         integer(int8), intent(in) :: rgba(:, :, :)
-        r%textures(id)%rgba(:, x + 1:x + size(rgba, 2), y + 1:y + size(rgba, 3)) = rgba
+        integer :: tx, x0, x1, row
+        if (size(rgba, 2) == 0 .or. size(rgba, 3) == 0) return
+        r%changes = r%changes + 1
+        associate (t => r%textures(id))
+            do tx = x / TILE, (x + size(rgba, 2) - 1) / TILE
+                x0 = max(x, tx * TILE)
+                x1 = min(x + size(rgba, 2), (tx + 1) * TILE) - 1
+                do row = y, y + size(rgba, 3) - 1
+                    if (all(t%rgba(:, x0 + 1:x1 + 1, row + 1) == &
+                        rgba(:, x0 - x + 1:x1 - x + 1, row - y + 1))) cycle
+                    t%rgba(:, x0 + 1:x1 + 1, row + 1) = rgba(:, x0 - x + 1:x1 - x + 1, row - y + 1)
+                    t%version(tx + 1, row / TILE + 1) = r%changes
+                    t%newest = r%changes
+                end do
+            end do
+        end associate
     end subroutine cpu_texture_update
 
     subroutine cpu_texture_release(r, id)
@@ -75,7 +109,7 @@ contains
         if (id < 1 .or. id > size(r%textures)) return
         r%textures(id)%width = 0
         r%textures(id)%height = 0
-        if (allocated(r%textures(id)%rgba)) deallocate (r%textures(id)%rgba)
+        if (allocated(r%textures(id)%rgba)) deallocate (r%textures(id)%rgba, r%textures(id)%version)
     end subroutine cpu_texture_release
 
     subroutine cpu_layer_set(r, id, shapes, count)
@@ -89,6 +123,8 @@ contains
             grown(1:size(r%layers)) = r%layers
             call move_alloc(grown, r%layers)
         end if
+        r%changes = r%changes + 1
+        r%layers(id)%version = r%changes
         r%layers(id)%count = count
         r%layers(id)%shapes = shapes(:, 1:count)
     end subroutine cpu_layer_set
@@ -99,46 +135,374 @@ contains
         if (.not. allocated(r%layers)) return
         if (id < 1 .or. id > size(r%layers)) return
         r%layers(id)%count = 0
+        r%changes = r%changes + 1
+        r%layers(id)%version = r%changes
         if (allocated(r%layers(id)%shapes)) deallocate (r%layers(id)%shapes)
     end subroutine cpu_layer_release
 
     ! --- drawing ------------------------------------------------------------------
 
     subroutine cpu_render(r, list)
+        !! The frame is in r%rgba, all of it. r%areas tells what changed.
         type(gfx_cpu_t), intent(inout) :: r
         type(gfx_list_t), intent(in) :: list
-        integer :: band
+        integer(int64), allocatable :: sums(:, :)
+        logical, allocatable :: changed(:, :)
+        integer :: ty
         if (r%width /= list%width .or. r%height /= list%height .or. &
             .not. allocated(r%rgba)) then
             if (allocated(r%rgba)) deallocate (r%rgba)
             r%width = list%width
             r%height = list%height
             allocate (r%rgba(4, r%width, r%height))
+            if (allocated(r%sums)) deallocate (r%sums)
         end if
-        ! Bands own disjoint rows, so they are drawn in parallel and each pixel
-        ! still receives its fragments in list order.
+        allocate (sums((r%width - 1) / TILE + 1, (r%height - 1) / TILE + 1))
+        call sum_list(r, list, sums)
+        allocate (changed(size(sums, 1), size(sums, 2)), source=.true.)
+        if (allocated(r%sums)) changed = sums /= r%sums
+        call move_alloc(sums, r%sums)
+        ! Rows of tiles own disjoint pixels, so they are drawn in parallel and
+        ! each pixel still receives its fragments in list order.
         !$omp parallel do schedule(dynamic)
-        do band = 0, (r%height - 1) / BAND_ROWS
-            call render_band(r, list, band * BAND_ROWS, &
-                min(r%height, (band + 1) * BAND_ROWS) - 1)
+        do ty = 1, size(changed, 2)
+            call render_row(r, list, ty, changed(:, ty))
         end do
         !$omp end parallel do
+        call note_areas(r, changed)
     end subroutine cpu_render
 
-    subroutine render_band(r, list, row0, row1)
-        !! The whole list, drawn into rows row0..row1 only.
+    subroutine next_run(marks, first, last)
+        !! The next neighbouring tiles with a mark behind `last`, first = 0: none.
+        logical, intent(in) :: marks(:)
+        integer, intent(out) :: first
+        integer, intent(inout) :: last
+        integer :: k
+        first = 0
+        do k = last + 1, size(marks)
+            if (marks(k)) then
+                if (first == 0) first = k
+                last = k
+            else if (first > 0) then
+                return
+            end if
+        end do
+    end subroutine next_run
+
+    subroutine note_areas(r, changed)
+        type(gfx_cpu_t), intent(inout) :: r
+        logical, intent(in) :: changed(:, :)
+        integer, allocatable :: more(:, :)
+        integer :: ty, first, last, k, a(4)
+        r%nareas = 0
+        if (.not. allocated(r%areas)) allocate (r%areas(4, 32))
+        do ty = 1, size(changed, 2)
+            last = 0
+            rows: do
+                call next_run(changed(:, ty), first, last)
+                if (first == 0) exit
+                a = [(first - 1) * TILE, (ty - 1) * TILE, 0, 0]
+                a(3) = min(r%width, last * TILE) - a(1)
+                a(4) = min(r%height, ty * TILE) - a(2)
+                ! The same columns as in the row above make one area.
+                do k = 1, r%nareas
+                    if (r%areas(1, k) == a(1) .and. r%areas(3, k) == a(3) .and. &
+                        r%areas(2, k) + r%areas(4, k) == a(2)) then
+                        r%areas(4, k) = r%areas(4, k) + a(4)
+                        cycle rows
+                    end if
+                end do
+                if (r%nareas == size(r%areas, 2)) then
+                    allocate (more(4, 2 * r%nareas))
+                    more(:, 1:r%nareas) = r%areas
+                    call move_alloc(more, r%areas)
+                end if
+                r%nareas = r%nareas + 1
+                r%areas(:, r%nareas) = a
+            end do rows
+        end do
+    end subroutine note_areas
+
+    ! --- sums of the tiles ---------------------------------------------------------
+
+    pure subroutine add(total, value)
+        !! No two values lead from one sum to the same next one, and the order
+        !! counts. The product stays below 2**63.
+        integer(int64), intent(inout) :: total
+        integer(int64), intent(in) :: value
+        integer(int64), parameter :: LOW = int(z'7FFFFFFF', int64), FACTOR = int(z'5BD1E994', int64)
+        total = ieor(ishftc(total, 23), value)
+        total = ieor(total, iand(total, LOW) * FACTOR)
+    end subroutine add
+
+    pure subroutine add_reals(total, v)
+        integer(int64), intent(inout) :: total
+        real(c_float), intent(in) :: v(:)
+        integer :: k
+        do k = 1, size(v)
+            call add(total, int(transfer(v(k), 0_c_int32_t), int64))
+        end do
+    end subroutine add_reals
+
+    subroutine sum_list(r, list, sums)
+        type(gfx_cpu_t), intent(in) :: r
+        type(gfx_list_t), intent(in) :: list
+        integer(int64), intent(out) :: sums(:, :)
+        integer :: b, k, area(4)
+        integer(int64) :: start, own
+        start = 0
+        call add_reals(start, list%clear)
+        sums = start
+        do b = 1, list%nbatches
+            associate (bt => list%batches(b))
+                if (bt%count <= 0 .or. bt%clip(3) <= 0 .or. bt%clip(4) <= 0) cycle
+                select case (bt%kind)
+                case (GFX_SHAPES)
+                    start = bt%kind
+                    call add_reals(start, bt%view)
+                    do k = bt%first + 1, bt%first + bt%count
+                        area = shape_area(list%shapes(:, k), bt%view)
+                        call keep_inside(area, r, bt%clip)
+                        if (area(1) > area(2) .or. area(3) > area(4)) cycle
+                        own = start
+                        call add_reals(own, list%shapes(:, k))
+                        call add_to_tiles(sums, area, bt%clip, own)
+                    end do
+                case (GFX_LAYER)
+                    if (.not. allocated(r%layers)) cycle
+                    if (bt%layer > size(r%layers)) cycle
+                    own = bt%kind
+                    call add_reals(own, bt%view)
+                    call add(own, int(bt%count, int64))
+                    call add(own, r%layers(bt%layer)%version)
+                    area = [0, r%width - 1, 0, r%height - 1]
+                    call keep_inside(area, r, bt%clip)
+                    call add_to_tiles(sums, area, bt%clip, own)
+                case (GFX_TEXTURED)
+                    call sum_pictures(r, list, bt, sums)
+                end select
+            end associate
+        end do
+    end subroutine sum_list
+
+    subroutine add_to_tiles(sums, area, clip, own)
+        !! The clip counts where its edge crosses the tile.
+        integer(int64), intent(inout) :: sums(:, :)
+        integer, intent(in) :: area(4), clip(4)
+        integer(int64), intent(in) :: own
+        integer :: tx, ty
+        do ty = area(3) / TILE, area(4) / TILE
+            do tx = area(1) / TILE, area(2) / TILE
+                call add(sums(tx + 1, ty + 1), own)
+                call add_clip(sums(tx + 1, ty + 1), clip, tx, ty)
+            end do
+        end do
+    end subroutine add_to_tiles
+
+    subroutine add_clip(total, clip, tx, ty)
+        integer(int64), intent(inout) :: total
+        integer, intent(in) :: clip(4), tx, ty
+        call add(total, int(max(0, clip(1) - tx * TILE), int64))
+        call add(total, int(max(0, clip(2) - ty * TILE), int64))
+        call add(total, int(min(TILE, clip(1) + clip(3) - tx * TILE), int64))
+        call add(total, int(min(TILE, clip(2) + clip(4) - ty * TILE), int64))
+    end subroutine add_clip
+
+    subroutine sum_pictures(r, list, bt, sums)
+        type(gfx_cpu_t), intent(in) :: r
+        type(gfx_list_t), intent(in) :: list
+        type(gfx_batch_t), intent(in) :: bt
+        integer(int64), intent(inout) :: sums(:, :)
+        integer(int64) :: start, own
+        integer :: k, c, area(4)
+        real(c_float) :: box(4), uv(4)
+        if (.not. allocated(r%textures)) return
+        if (bt%texture < 1 .or. bt%texture > size(r%textures)) return
+        if (r%textures(bt%texture)%width <= 0) return
+        start = bt%kind + merge(8, 0, bt%linear)
+        call add(start, int(bt%texture, int64))
+        k = bt%first + 1
+        do while (k <= bt%first + bt%count)
+            own = start
+            if (k + 5 <= bt%first + bt%count) then
+                if (is_upright(list, list%idx(k:k + 5), box, uv)) then
+                    call add_reals(own, box)
+                    call add_reals(own, uv)
+                    call add_reals(own, list%verts(5:8, list%idx(k) + 1))
+                    area = pixels_between(box(1:2), box(3:4))
+                    call keep_inside(area, r, bt%clip)
+                    call add_picture(r%textures(bt%texture), sums, area, bt%clip, own, box, uv)
+                    k = k + 6
+                    cycle
+                end if
+            end if
+            do c = k, k + 2
+                call add_reals(own, list%verts(:, list%idx(c) + 1))
+            end do
+            call add(own, r%textures(bt%texture)%newest)
+            area = triangle_area(list, list%idx(k:k + 2))
+            call keep_inside(area, r, bt%clip)
+            call add_to_tiles(sums, area, bt%clip, own)
+            k = k + 3
+        end do
+    end subroutine sum_pictures
+
+    subroutine add_picture(t, sums, area, clip, own, box, uv)
+        !! For each tile the versions of the texels that it shows.
+        type(cpu_texture_t), intent(in) :: t
+        integer(int64), intent(inout) :: sums(:, :)
+        integer, intent(in) :: area(4), clip(4)
+        integer(int64), intent(in) :: own
+        real(c_float), intent(in) :: box(4), uv(4)
+        integer :: tx, ty, a, b, columns(2), rows(2)
+        do ty = area(3) / TILE, area(4) / TILE
+            rows = texel_tiles(max(area(3), ty * TILE), min(area(4), (ty + 1) * TILE - 1), &
+                box(2), box(4), uv(2), uv(4), t%height)
+            do tx = area(1) / TILE, area(2) / TILE
+                columns = texel_tiles(max(area(1), tx * TILE), min(area(2), (tx + 1) * TILE - 1), &
+                    box(1), box(3), uv(1), uv(3), t%width)
+                call add(sums(tx + 1, ty + 1), own)
+                call add_clip(sums(tx + 1, ty + 1), clip, tx, ty)
+                do b = rows(1), rows(2)
+                    do a = columns(1), columns(2)
+                        call add(sums(tx + 1, ty + 1), t%version(a, b))
+                    end do
+                end do
+            end do
+        end do
+    end subroutine add_picture
+
+    pure function texel_tiles(p0, p1, x0, x1, u0, u1, n) result(tiles)
+        !! First and last tile of the texels behind the pixels p0 to p1 of a
+        !! picture from x0 to x1, with the neighbours that smoothing needs.
+        integer, intent(in) :: p0, p1, n
+        real(c_float), intent(in) :: x0, x1, u0, u1
+        integer :: tiles(2)
+        real :: a, b, du
+        du = (u1 - u0) * real(n) / (x1 - x0)
+        a = u0 * real(n) + (real(p0) + 0.5 - x0) * du
+        b = u0 * real(n) + (real(p1) + 0.5 - x0) * du
+        tiles(1) = min(n - 1, max(0, int(floor(min(a, b))) - 2)) / TILE + 1
+        tiles(2) = min(n - 1, max(0, int(floor(max(a, b))) + 2)) / TILE + 1
+    end function texel_tiles
+
+    ! --- places ---------------------------------------------------------------------
+
+    pure function pixels_between(lo, hi) result(area)
+        !! x0, x1, y0, y1 of the pixels whose centres lie in [lo, hi).
+        real, intent(in) :: lo(2), hi(2)
+        integer :: area(4)
+        area = [int(ceiling(lo(1) - 0.5)), int(ceiling(hi(1) - 0.5)) - 1, &
+            int(ceiling(lo(2) - 0.5)), int(ceiling(hi(2) - 0.5)) - 1]
+    end function pixels_between
+
+    pure subroutine keep_inside(area, r, clip)
+        integer, intent(inout) :: area(4)
+        type(gfx_cpu_t), intent(in) :: r
+        integer, intent(in) :: clip(4)
+        area(1) = max(area(1), clip(1), 0)
+        area(2) = min(area(2), clip(1) + clip(3) - 1, r%width - 1)
+        area(3) = max(area(3), clip(2), 0)
+        area(4) = min(area(4), clip(2) + clip(4) - 1, r%height - 1)
+    end subroutine keep_inside
+
+    pure function shape_area(s, view) result(area)
+        !! The quad of shape.vert.
+        real(c_float), intent(in) :: s(16), view(12)
+        integer :: area(4)
+        real :: a(2), b(2), d
+        select case (nint(s(15)))
+        case (GFX_RECT)
+            a = s(1:2)
+            b = s(1:2) + s(3:4)
+            if (s(13) > 0.0 .or. s(14) /= aint(s(14))) then
+                a = a - 1.0
+                b = b + 1.0
+            end if
+            area = pixels_between(a, b)
+        case (GFX_LINE)
+            a = view(5) * s(1:2) + view(6:7)
+            b = view(5) * s(3:4) + view(6:7)
+            d = 0.5 * s(14) * merge(view(10), 1.0_c_float, s(16) > 0.5) + 1.0
+            area = pixels_between(min(a, b) - d, max(a, b) + d)
+        case default
+            a = view(5) * s(1:2) + view(6:7)
+            d = 0.5 * disc_size(s, view) + 1.0
+            area = pixels_between(a - d, a + d)
+        end select
+    end function shape_area
+
+    pure real function disc_size(s, view)
+        real(c_float), intent(in) :: s(16), view(12)
+        disc_size = max(s(3) * merge(view(8), view(10), s(16) > 0.5), view(9))
+    end function disc_size
+
+    pure function triangle_area(list, tri) result(area)
+        type(gfx_list_t), intent(in) :: list
+        integer(c_int32_t), intent(in) :: tri(3)
+        integer :: area(4), k
+        real :: v(2, 3)
+        do k = 1, 3
+            v(:, k) = list%verts(1:2, tri(k) + 1)
+        end do
+        area = pixels_between(minval(v, dim=2), maxval(v, dim=2))
+    end function triangle_area
+
+    logical function is_upright(list, qidx, box, uv) result(ok)
+        !! Two triangles that show a rectangle of the texture upright, as glyphs
+        !! and pictures do. box and uv: left, top, right, bottom.
+        type(gfx_list_t), intent(in) :: list
+        integer(c_int32_t), intent(in) :: qidx(6)
+        real(c_float), intent(out) :: box(4), uv(4)
+        integer :: i1, i3
+        ok = .false.
+        box = 0.0
+        uv = 0.0
+        if (qidx(1) /= qidx(4) .or. qidx(3) /= qidx(5)) return
+        i1 = qidx(2) + 1
+        i3 = qidx(6) + 1
+        box = [list%verts(1:2, qidx(1) + 1), list%verts(1:2, qidx(3) + 1)]
+        uv = [list%verts(3:4, qidx(1) + 1), list%verts(3:4, qidx(3) + 1)]
+        if (box(3) <= box(1) .or. box(4) <= box(2)) return
+        ok = list%verts(2, i1) == box(2) .and. list%verts(1, i1) == box(3) .and. &
+            list%verts(1, i3) == box(1) .and. list%verts(2, i3) == box(4) .and. &
+            list%verts(4, i1) == uv(2) .and. list%verts(3, i1) == uv(3) .and. &
+            list%verts(3, i3) == uv(1) .and. list%verts(4, i3) == uv(4)
+    end function is_upright
+
+    ! --- painting -------------------------------------------------------------------
+
+    subroutine render_row(r, list, ty, changed)
         type(gfx_cpu_t), intent(inout) :: r
         type(gfx_list_t), intent(in) :: list
-        integer, intent(in) :: row0, row1
-        integer :: b, k, clip(4), top, bottom
-        call fill_area(r, unorm(list%clear), 0, r%width - 1, row0, row1)
+        integer, intent(in) :: ty
+        logical, intent(in) :: changed(:)
+        integer :: first, last
+        last = 0
+        do
+            call next_run(changed, first, last)
+            if (first == 0) return
+            call render_part(r, list, (first - 1) * TILE, min(r%width, last * TILE) - 1, &
+                (ty - 1) * TILE, min(r%height, ty * TILE) - 1)
+        end do
+    end subroutine render_row
+
+    subroutine render_part(r, list, column0, column1, row0, row1)
+        !! The whole list, drawn into this rectangle only.
+        type(gfx_cpu_t), intent(inout) :: r
+        type(gfx_list_t), intent(in) :: list
+        integer, intent(in) :: column0, column1, row0, row1
+        integer :: b, k, clip(4), top, bottom, left, right
+        call fill_area(r, unorm(list%clear), column0, column1, row0, row1)
         do b = 1, list%nbatches
             associate (bt => list%batches(b))
                 if (bt%count <= 0 .or. bt%clip(3) <= 0 .or. bt%clip(4) <= 0) cycle
                 top = max(bt%clip(2), row0)
                 bottom = min(bt%clip(2) + bt%clip(4) - 1, row1)
-                if (bottom < top) cycle
-                clip = [bt%clip(1), top, bt%clip(3), bottom - top + 1]
+                left = max(bt%clip(1), column0)
+                right = min(bt%clip(1) + bt%clip(3) - 1, column1)
+                if (bottom < top .or. right < left) cycle
+                clip = [left, top, right - left + 1, bottom - top + 1]
                 select case (bt%kind)
                 case (GFX_SHAPES)
                     do k = bt%first + 1, bt%first + bt%count
@@ -167,7 +531,7 @@ contains
                 end select
             end associate
         end do
-    end subroutine render_band
+    end subroutine render_part
 
     subroutine fill_area(r, q, x0, x1, y0, y1)
         !! One colour. Only the first row is written pixel by pixel, since a
@@ -198,65 +562,43 @@ contains
         type(gfx_cpu_t), intent(inout) :: r
         real(c_float), intent(in) :: s(16), view(12)
         integer, intent(in) :: clip(4)
-        real :: geo(4), fill(4), stroke(4), p(4), lo(2), hi(2), a(2), bb(2), c(2), d, rad
-        real :: xf(4), extra(4)
-        integer :: kind, x0, x1, y0, y1, x, y
+        real :: geo(4), fill(4), stroke(4), p(4)
+        integer :: kind, area(4), x, y
         real :: px(2), out(4)
         geo = s(1:4)
         fill = s(5:8)
         stroke = s(9:12)
         p = s(13:16)
-        xf = view(5:8)
-        extra = view(9:12)
         kind = nint(p(3))
+        area = shape_area(s, view)
+        call keep_inside(area, r, clip)
+        if (area(1) > area(2) .or. area(3) > area(4)) return
         select case (kind)
         case (GFX_RECT)
-            lo = geo(1:2)
-            hi = geo(1:2) + geo(3:4)
-            if (p(1) > 0.0 .or. p(2) /= aint(p(2))) then
-                lo = lo - 1.0
-                hi = hi + 1.0
-            end if
         case (GFX_LINE)
-            a = xf(1) * geo(1:2) + xf(2:3)
-            bb = xf(1) * geo(3:4) + xf(2:3)
-            geo = [a, bb]
-            rad = 0.5 * p(2) * merge(extra(2), 1.0, p(4) > 0.5) + 1.0
-            p(2) = p(2) * merge(extra(2), 1.0, p(4) > 0.5)
-            lo = min(a, bb) - rad
-            hi = max(a, bb) + rad
+            geo = [view(5) * s(1:2) + view(6:7), view(5) * s(3:4) + view(6:7)]
+            p(2) = p(2) * merge(view(10), 1.0_c_float, p(4) > 0.5)
         case default
-            c = xf(1) * geo(1:2) + xf(2:3)
-            d = max(geo(3) * merge(xf(4), extra(2), p(4) > 0.5), extra(1))
-            geo = [c, 0.5 * d, 0.0]
-            lo = c - 0.5 * d - 1.0
-            hi = c + 0.5 * d + 1.0
+            geo = [view(5) * s(1:2) + view(6:7), 0.5 * disc_size(s, view), 0.0]
         end select
-        ! Pixels whose centres lie in [lo, hi), inside the clip and the target.
-        y0 = max(int(ceiling(lo(2) - 0.5)), clip(2), 0)
-        y1 = min(int(ceiling(hi(2) - 0.5)) - 1, clip(2) + clip(4) - 1, r%height - 1)
-        if (y0 > y1) return
-        x0 = max(int(ceiling(lo(1) - 0.5)), clip(1), 0)
-        x1 = min(int(ceiling(hi(1) - 0.5)) - 1, clip(1) + clip(3) - 1, r%width - 1)
-        if (x0 > x1) return
         ! A plain rectangle has uniform colour across its interior, so opaque ones
         ! write directly and translucent ones premultiply once outside the loop.
         if (kind == GFX_RECT .and. p(4) <= 0.5 .and. p(1) <= 0.0 .and. p(2) <= 0.0) then
             if (fill(4) <= 0.0) return
             if (fill(4) >= 1.0) then
-                call fill_area(r, unorm(premul(fill, 1.0)), x0, x1, y0, y1)
+                call fill_area(r, unorm(premul(fill, 1.0)), area(1), area(2), area(3), area(4))
                 return
             end if
             out = premul(fill, 1.0)
-            do y = y0, y1
-                do x = x0, x1
+            do y = area(3), area(4)
+                do x = area(1), area(2)
                     call blend(r, x, y, out)
                 end do
             end do
             return
         end if
-        do y = y0, y1
-            do x = x0, x1
+        do y = area(3), area(4)
+            do x = area(1), area(2)
                 px = [x + 0.5, y + 0.5]
                 out = shade(kind, px, geo, fill, stroke, p, x, y)
                 call blend(r, x, y, out)
@@ -333,8 +675,9 @@ contains
         integer, intent(in) :: texture, clip(4)
         logical, intent(in) :: linear
         real, parameter :: INV255 = 1.0 / 255.0
-        integer :: i0, i1, i2, i3, ix0, ix1, iy0, iy1, x, y, tw, th, ti, tj, ta
+        integer :: i0, area(4), ix0, ix1, iy0, iy1, x, y, tw, th, ti, tj, ta
         integer :: ti0, ti1, tj0, tj1, a00, a10, a01, a11
+        real(c_float) :: box(4), uv(4)
         real :: x0, y0, x1, y1, u0, v0, u1, v1, du, dv, col(4), a, inv_a, src(4), dst(4)
         real :: u_base, v_base, fx, fy, tx, ty, w00, w10, w01, w11, tcol(4)
         integer(int8) :: tb(4), b00(4), b10(4), b01(4), b11(4), solid_q(4)
@@ -342,24 +685,16 @@ contains
         integer :: shift(2)
 
         handled = .false.
-        if (qidx(1) /= qidx(4) .or. qidx(3) /= qidx(5)) return
+        if (.not. is_upright(list, qidx, box, uv)) return
         i0 = qidx(1) + 1
-        i1 = qidx(2) + 1
-        i2 = qidx(3) + 1
-        i3 = qidx(6) + 1
-        x0 = list%verts(1, i0)
-        y0 = list%verts(2, i0)
-        x1 = list%verts(1, i2)
-        y1 = list%verts(2, i2)
-        if (x1 <= x0 .or. y1 <= y0) return
-        if (list%verts(2, i1) /= y0 .or. list%verts(1, i1) /= x1 .or. &
-            list%verts(1, i3) /= x0 .or. list%verts(2, i3) /= y1) return
-        u0 = list%verts(3, i0)
-        v0 = list%verts(4, i0)
-        u1 = list%verts(3, i2)
-        v1 = list%verts(4, i2)
-        if (list%verts(4, i1) /= v0 .or. list%verts(3, i1) /= u1 .or. &
-            list%verts(3, i3) /= u0 .or. list%verts(4, i3) /= v1) return
+        x0 = box(1)
+        y0 = box(2)
+        x1 = box(3)
+        y1 = box(4)
+        u0 = uv(1)
+        v0 = uv(2)
+        u1 = uv(3)
+        v1 = uv(4)
         if (.not. allocated(r%textures)) return
         if (texture < 1 .or. texture > size(r%textures)) return
         tw = r%textures(texture)%width
@@ -367,12 +702,13 @@ contains
         if (tw <= 0 .or. th <= 0) return
 
         handled = .true.
-        iy0 = max(int(ceiling(y0 - 0.5)), clip(2), 0)
-        iy1 = min(int(ceiling(y1 - 0.5)) - 1, clip(2) + clip(4) - 1, r%height - 1)
-        if (iy0 > iy1) return
-        ix0 = max(int(ceiling(x0 - 0.5)), clip(1), 0)
-        ix1 = min(int(ceiling(x1 - 0.5)) - 1, clip(1) + clip(3) - 1, r%width - 1)
-        if (ix0 > ix1) return
+        area = pixels_between([x0, y0], [x1, y1])
+        call keep_inside(area, r, clip)
+        ix0 = area(1)
+        ix1 = area(2)
+        iy0 = area(3)
+        iy1 = area(4)
+        if (ix0 > ix1 .or. iy0 > iy1) return
 
         col = list%verts(5:8, i0)
         if (col(4) <= 0.0) return
@@ -510,22 +846,19 @@ contains
         integer, intent(in) :: texture, clip(4)
         logical, intent(in) :: linear
         real :: v(2, 3), uv(2, 3), col(4), area, w(3), px(2), tex(4), c(4)
-        integer :: x0, x1, y0, y1, x, y, k
+        integer :: box(4), x, y, k
         do k = 1, 3
             v(:, k) = list%verts(1:2, tri(k) + 1)
             uv(:, k) = list%verts(3:4, tri(k) + 1)
         end do
-        y0 = max(int(ceiling(minval(v(2, :)) - 0.5)), clip(2), 0)
-        y1 = min(int(ceiling(maxval(v(2, :)) - 0.5)) - 1, clip(2) + clip(4) - 1, r%height - 1)
-        if (y0 > y1) return
-        x0 = max(int(ceiling(minval(v(1, :)) - 0.5)), clip(1), 0)
-        x1 = min(int(ceiling(maxval(v(1, :)) - 0.5)) - 1, clip(1) + clip(3) - 1, r%width - 1)
-        if (x0 > x1) return
+        box = triangle_area(list, tri)
+        call keep_inside(box, r, clip)
+        if (box(1) > box(2) .or. box(3) > box(4)) return
         col = list%verts(5:8, tri(1) + 1)
         area = edge(v(:, 1), v(:, 2), v(:, 3))
         if (area == 0.0) return
-        do y = y0, y1
-            do x = x0, x1
+        do y = box(3), box(4)
+            do x = box(1), box(2)
                 px = [x + 0.5, y + 0.5]
                 w(1) = edge(v(:, 2), v(:, 3), px) / area
                 w(2) = edge(v(:, 3), v(:, 1), px) / area
