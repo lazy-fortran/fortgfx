@@ -9,7 +9,7 @@ module fortgfx_rows
     use iso_fortran_env, only: int8, int32, int64
     implicit none
     private
-    public :: row_fill, row_pairs, row_texels, row_copy, over, colour_pixel, tint_t
+    public :: row_fill, row_pairs, row_texels, row_copy, over, mixed, colour_pixel, tint_t
 
     integer(int64), parameter :: LOW = int(z'00FF00FF', int64), HALF = int(z'00800080', int64)
     integer(int64), parameter :: LOW4 = int(z'00FF00FF00FF00FF', int64)
@@ -46,6 +46,21 @@ contains
         b = iand(ishft(b + iand(ishft(b, -8), LOW), -8), LOW) + iand(ishft(int(s, int64), -8), LOW)
         p = ior(int(a, int32), ishft(int(b, int32), 8))
     end function over
+
+    pure integer(int32) function mixed(inside, border, inner, outer) result(p)
+        !! Two premultiplied colours, the first with the coverage inner, the
+        !! second with outer - inner, of 255.
+        integer(int32), intent(in) :: inside, border
+        integer, intent(in) :: inner, outer
+        integer(int64) :: a, b, k, m
+        k = inner
+        m = outer - inner
+        a = iand(int(inside, int64), LOW) * k + iand(int(border, int64), LOW) * m + HALF
+        b = iand(ishft(int(inside, int64), -8), LOW) * k + iand(ishft(int(border, int64), -8), LOW) * m + HALF
+        a = iand(ishft(a + iand(ishft(a, -8), LOW), -8), LOW)
+        b = iand(ishft(b + iand(ishft(b, -8), LOW), -8), LOW)
+        p = ior(int(a, int32), ishft(int(b, int32), 8))
+    end function mixed
 
     pure subroutine row_fill(n, d, c)
         integer, intent(in) :: n

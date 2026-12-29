@@ -8,11 +8,13 @@ module fortgfx_cpu
     !! Only what changed is painted. For each tile of the frame a sum is formed
     !! over all that touches it, in order: numbers of the shapes, corners of the
     !! pictures and versions of the texels behind them. A tile whose sum is that
-    !! of the last frame keeps its pixels.
+    !! of the last frame keeps its pixels. What lies below an opaque item that
+    !! covers the whole tile is neither summed nor painted.
     use iso_c_binding, only: c_float, c_int32_t, c_f_pointer, c_loc
     use iso_fortran_env, only: int8, int32, int64
     use fortgfx_list
-    use fortgfx_rows, only: row_fill, row_pairs, row_texels, row_copy, over, colour_pixel, tint_t
+    use fortgfx_rows, only: row_fill, row_pairs, row_texels, row_copy, over, mixed, &
+        colour_pixel, tint_t
     implicit none
     private
     public :: gfx_cpu_t, cpu_render, cpu_texture_create, cpu_texture_update, &
@@ -32,6 +34,28 @@ module fortgfx_cpu
         real(c_float), allocatable :: shapes(:, :)
     end type cpu_layer_t
 
+    type :: placed_t
+        !! A layer where a list shows it. The boxes of its shapes are kept as
+        !! long as shapes and view stay the same.
+        integer :: layer = 0
+        integer(int64) :: version = -1
+        real(c_float) :: view(12) = 0
+        integer, allocatable :: box(:, :) ! x0, x1, y0, y1 of each shape
+    end type placed_t
+
+    type :: items_t
+        !! What the list draws, in its order, each kind of number in an array of
+        !! its own. An item is a shape, a layer, an upright picture or a triangle.
+        integer :: count = 0
+        integer, allocatable :: kind(:), batch(:), first(:) ! first: shape, place in idx, or placed layer
+        integer, allocatable :: box(:, :)                   ! x0, x1, y0, y1 inside clip and frame
+    end type items_t
+
+    type :: bins_t
+        !! Items of each row of tiles, in their order: start(row) to start(row + 1) - 1.
+        integer, allocatable :: start(:), item(:), part(:) ! part: shape of a layer
+    end type bins_t
+
     type :: gfx_cpu_t
         integer :: width = 0, height = 0
         integer(int8), allocatable :: rgba(:, :, :) ! (4, width, height), the frame
@@ -40,13 +64,22 @@ module fortgfx_cpu
         !! What the last cpu_render changed: x, y, width, height of each part.
         integer :: nareas = 0
         integer, allocatable :: areas(:, :)
-        integer(int64), allocatable, private :: sums(:, :)
         integer(int64), private :: changes = 0 ! of textures and layers, never the same number twice
+        integer(int64), allocatable, private :: sums(:, :), last_sums(:, :)
+        integer, allocatable, private :: bottom(:, :) ! the item that covers the whole tile, 0: none
+        logical, allocatable, private :: changed(:, :)
+        type(items_t), private :: items
+        type(placed_t), allocatable, private :: placed(:)
+        integer, private :: nplaced = 0
+        type(bins_t), private :: bins
     end type gfx_cpu_t
 
     ! Pixels of a tile in both directions. Each row of tiles is drawn by one
     ! thread, all batches in order.
     integer, parameter :: TILE = 32
+    integer, parameter :: NOTHING(4) = [1, 0, 1, 0] ! an area without pixels
+    integer, parameter :: UPRIGHT = 4 ! kind of an item: a picture of two triangles
+    integer(int64), parameter :: COVERED = 1 ! first sum of a tile below which nothing is seen
     ! Keeps computed ends of a run clear of rounding, in pixels.
     real, parameter :: ROUNDING = 1.0 / 64.0
 
@@ -179,31 +212,38 @@ contains
         !! The frame is in r%rgba, all of it. r%areas tells what changed.
         type(gfx_cpu_t), intent(inout) :: r
         type(gfx_list_t), intent(in) :: list
-        integer(int64), allocatable :: sums(:, :)
-        logical, allocatable :: changed(:, :)
         integer :: ty
-        if (r%width /= list%width .or. r%height /= list%height .or. &
-            .not. allocated(r%rgba)) then
-            if (allocated(r%rgba)) deallocate (r%rgba)
-            r%width = list%width
-            r%height = list%height
-            allocate (r%rgba(4, r%width, r%height))
-            if (allocated(r%sums)) deallocate (r%sums)
-        end if
-        allocate (sums((r%width - 1) / TILE + 1, (r%height - 1) / TILE + 1))
-        call sum_list(r, list, sums)
-        allocate (changed(size(sums, 1), size(sums, 2)), source=.true.)
-        if (allocated(r%sums)) changed = sums /= r%sums
-        call move_alloc(sums, r%sums)
+        logical :: is_new
+        is_new = r%width /= list%width .or. r%height /= list%height .or. .not. allocated(r%rgba)
+        if (is_new) call set_size(r, list%width, list%height)
+        call sum_list(r, list)
+        r%changed = is_new .or. r%sums /= r%last_sums
+        r%last_sums = r%sums
+        r%nareas = 0
+        if (.not. any(r%changed)) return
+        call fill_bins(r)
         ! Rows of tiles own disjoint pixels, so they are drawn in parallel and
         ! each pixel still receives its fragments in list order.
         !$omp parallel do schedule(dynamic)
-        do ty = 1, size(changed, 2)
-            call render_row(r, list, ty, changed(:, ty))
+        do ty = 1, size(r%changed, 2)
+            call render_row(r, list, ty)
         end do
         !$omp end parallel do
-        call note_areas(r, changed)
+        call note_areas(r, r%changed)
     end subroutine cpu_render
+
+    subroutine set_size(r, width, height)
+        type(gfx_cpu_t), intent(inout) :: r
+        integer, intent(in) :: width, height
+        integer :: columns, rows
+        if (allocated(r%rgba)) deallocate (r%rgba, r%sums, r%last_sums, r%bottom, r%changed)
+        r%width = width
+        r%height = height
+        columns = (width - 1) / TILE + 1
+        rows = (height - 1) / TILE + 1
+        allocate (r%rgba(4, width, height), r%sums(columns, rows), r%last_sums(columns, rows), &
+            r%bottom(columns, rows), r%changed(columns, rows))
+    end subroutine set_size
 
     subroutine next_run(marks, first, last)
         !! The next neighbouring tiles with a mark behind `last`, first = 0: none.
@@ -277,15 +317,19 @@ contains
         end do
     end subroutine add_reals
 
-    subroutine sum_list(r, list, sums)
-        type(gfx_cpu_t), intent(in) :: r
+    subroutine sum_list(r, list)
+        !! Notes the items of the list, and for each tile the sum of those that
+        !! can be seen there.
+        type(gfx_cpu_t), intent(inout) :: r
         type(gfx_list_t), intent(in) :: list
-        integer(int64), intent(out) :: sums(:, :)
         integer :: b, k, area(4)
         integer(int64) :: start, own
+        r%items%count = 0
+        r%nplaced = 0
+        r%bottom = 0
         start = 0
         call add_reals(start, list%clear)
-        sums = start
+        r%sums = start
         do b = 1, list%nbatches
             associate (bt => list%batches(b))
                 if (bt%count <= 0 .or. bt%clip(3) <= 0 .or. bt%clip(4) <= 0) cycle
@@ -299,38 +343,147 @@ contains
                         if (area(1) > area(2) .or. area(3) > area(4)) cycle
                         own = start
                         call add_reals(own, list%shapes(:, k))
-                        call add_to_tiles(sums, area, bt%clip, own)
+                        call add_item(r%items, GFX_SHAPES, b, k, area)
+                        call add_to_tiles(r, area, opaque_part(list%shapes(:, k), area), bt%clip, own)
                     end do
                 case (GFX_LAYER)
                     if (.not. allocated(r%layers)) cycle
                     if (bt%layer > size(r%layers)) cycle
+                    if (r%layers(bt%layer)%count == 0) cycle
                     own = bt%kind
                     call add_reals(own, bt%view)
                     call add(own, int(bt%count, int64))
                     call add(own, r%layers(bt%layer)%version)
                     area = [0, r%width - 1, 0, r%height - 1]
                     call keep_inside(area, r, bt%clip)
-                    call add_to_tiles(sums, area, bt%clip, own)
+                    if (area(1) > area(2) .or. area(3) > area(4)) cycle
+                    call place_layer(r, bt%layer, bt%view)
+                    call add_item(r%items, GFX_LAYER, b, r%nplaced, area)
+                    call add_to_tiles(r, area, NOTHING, bt%clip, own)
                 case (GFX_TEXTURED)
-                    call sum_pictures(r, list, bt, sums)
+                    call sum_pictures(r, list, b)
                 end select
             end associate
         end do
     end subroutine sum_list
 
-    subroutine add_to_tiles(sums, area, clip, own)
-        !! The clip counts where its edge crosses the tile.
-        integer(int64), intent(inout) :: sums(:, :)
-        integer, intent(in) :: area(4), clip(4)
+    subroutine add_item(items, kind, batch, first, box)
+        type(items_t), intent(inout) :: items
+        integer, intent(in) :: kind, batch, first, box(4)
+        integer :: n
+        if (.not. allocated(items%kind)) allocate (items%kind(256), items%batch(256), items%first(256), &
+            items%box(4, 256))
+        n = items%count + 1
+        if (n > size(items%kind)) then
+            call double(items%kind)
+            call double(items%batch)
+            call double(items%first)
+            call double_boxes(items%box)
+        end if
+        items%count = n
+        items%kind(n) = kind
+        items%batch(n) = batch
+        items%first(n) = first
+        items%box(:, n) = box
+    end subroutine add_item
+
+    pure subroutine double(list)
+        integer, allocatable, intent(inout) :: list(:)
+        integer, allocatable :: larger(:)
+        allocate (larger(2 * size(list)))
+        larger(1:size(list)) = list
+        call move_alloc(larger, list)
+    end subroutine double
+
+    pure subroutine double_boxes(list)
+        integer, allocatable, intent(inout) :: list(:, :)
+        integer, allocatable :: larger(:, :)
+        allocate (larger(4, 2 * size(list, 2)))
+        larger(:, 1:size(list, 2)) = list
+        call move_alloc(larger, list)
+    end subroutine double_boxes
+
+    subroutine place_layer(r, id, view)
+        type(gfx_cpu_t), intent(inout) :: r
+        integer, intent(in) :: id
+        real(c_float), intent(in) :: view(12)
+        type(placed_t), allocatable :: more(:)
+        integer :: k
+        if (.not. allocated(r%placed)) allocate (r%placed(4))
+        if (r%nplaced == size(r%placed)) then
+            allocate (more(2 * r%nplaced))
+            more(1:r%nplaced) = r%placed
+            call move_alloc(more, r%placed)
+        end if
+        r%nplaced = r%nplaced + 1
+        associate (p => r%placed(r%nplaced), layer => r%layers(id))
+            if (p%layer == id .and. p%version == layer%version .and. all(p%view == view)) return
+            if (allocated(p%box)) then
+                if (size(p%box, 2) /= layer%count) deallocate (p%box)
+            end if
+            if (.not. allocated(p%box)) allocate (p%box(4, layer%count))
+            do k = 1, layer%count
+                p%box(:, k) = shape_area(layer%shapes(:, k), view)
+            end do
+            p%layer = id
+            p%version = layer%version
+            p%view = view
+        end associate
+    end subroutine place_layer
+
+    pure function opaque_part(s, area) result(part)
+        !! A rectangle of pixels that the shape covers wholly, in the area.
+        real(c_float), intent(in) :: s(16)
+        integer, intent(in) :: area(4)
+        integer :: part(4)
+        real :: inset
+        part = NOTHING
+        if (nint(s(15)) /= GFX_RECT .or. s(8) < 1.0 .or. s(16) > 0.5) return
+        inset = 0.0
+        ! 0.3 of the radius: the corner of a square inside a circle, 1 - sqrt(1/2).
+        if (s(13) > 0.0 .or. s(14) > 0.0) inset = max(s(13), 0.0) * 0.3 + max(s(14), 0.0) + 1.0
+        part = pixels_between(s(1:2) + inset, s(1:2) + s(3:4) - inset)
+        part = [max(part(1), area(1)), min(part(2), area(2)), max(part(3), area(3)), min(part(4), area(4))]
+    end function opaque_part
+
+    pure function whole_tiles(p0, p1, n) result(tiles)
+        !! First and last tile (from 0) that lie wholly in the pixels p0 to p1 of n.
+        integer, intent(in) :: p0, p1, n
+        integer :: tiles(2)
+        tiles(1) = (p0 + TILE - 1) / TILE
+        tiles(2) = (p1 + 1) / TILE - 1
+        if (p1 == n - 1) tiles(2) = p1 / TILE
+    end function whole_tiles
+
+    subroutine add_to_tiles(r, area, opaque, clip, own)
+        !! Adds the newest item. The clip counts where its edge crosses the
+        !! tile. What an opaque item covers wholly no longer counts there.
+        type(gfx_cpu_t), intent(inout) :: r
+        integer, intent(in) :: area(4), opaque(4), clip(4)
         integer(int64), intent(in) :: own
-        integer :: tx, ty
+        integer :: tx, ty, columns(2), rows(2)
+        columns = [1, 0]
+        rows = [1, 0]
+        if (opaque(1) <= opaque(2) .and. opaque(3) <= opaque(4)) then
+            columns = whole_tiles(opaque(1), opaque(2), r%width)
+            rows = whole_tiles(opaque(3), opaque(4), r%height)
+        end if
         do ty = area(3) / TILE, area(4) / TILE
             do tx = area(1) / TILE, area(2) / TILE
-                call add(sums(tx + 1, ty + 1), own)
-                call add_clip(sums(tx + 1, ty + 1), clip, tx, ty)
+                if (tx >= columns(1) .and. tx <= columns(2) .and. ty >= rows(1) .and. ty <= rows(2)) &
+                    call cover_tile(r, tx, ty)
+                call add(r%sums(tx + 1, ty + 1), own)
+                call add_clip(r%sums(tx + 1, ty + 1), clip, tx, ty)
             end do
         end do
     end subroutine add_to_tiles
+
+    subroutine cover_tile(r, tx, ty)
+        type(gfx_cpu_t), intent(inout) :: r
+        integer, intent(in) :: tx, ty
+        r%sums(tx + 1, ty + 1) = COVERED
+        r%bottom(tx + 1, ty + 1) = r%items%count
+    end subroutine cover_tile
 
     subroutine add_clip(total, clip, tx, ty)
         integer(int64), intent(inout) :: total
@@ -341,69 +494,155 @@ contains
         call add(total, int(min(TILE, clip(2) + clip(4) - ty * TILE), int64))
     end subroutine add_clip
 
-    subroutine sum_pictures(r, list, bt, sums)
-        type(gfx_cpu_t), intent(in) :: r
+    subroutine sum_pictures(r, list, b)
+        type(gfx_cpu_t), intent(inout) :: r
         type(gfx_list_t), intent(in) :: list
-        type(gfx_batch_t), intent(in) :: bt
-        integer(int64), intent(inout) :: sums(:, :)
+        integer, intent(in) :: b
         integer(int64) :: start, own
         integer :: k, c, area(4)
         real(c_float) :: box(4), uv(4)
-        if (.not. allocated(r%textures)) return
-        if (bt%texture < 1 .or. bt%texture > size(r%textures)) return
-        if (r%textures(bt%texture)%width <= 0) return
-        start = bt%kind + merge(8, 0, bt%linear)
-        call add(start, int(bt%texture, int64))
-        k = bt%first + 1
-        do while (k <= bt%first + bt%count)
-            own = start
-            if (k + 5 <= bt%first + bt%count) then
-                if (is_upright(list, list%idx(k:k + 5), box, uv)) then
-                    call add_reals(own, box)
-                    call add_reals(own, uv)
-                    call add_reals(own, list%verts(5:8, list%idx(k) + 1))
-                    area = pixels_between(box(1:2), box(3:4))
-                    call keep_inside(area, r, bt%clip)
-                    call add_picture(r%textures(bt%texture), sums, area, bt%clip, own, box, uv)
-                    k = k + 6
-                    cycle
+        associate (bt => list%batches(b))
+            if (.not. allocated(r%textures)) return
+            if (bt%texture < 1 .or. bt%texture > size(r%textures)) return
+            if (r%textures(bt%texture)%width <= 0) return
+            start = bt%kind + merge(8, 0, bt%linear)
+            call add(start, int(bt%texture, int64))
+            k = bt%first + 1
+            do while (k <= bt%first + bt%count)
+                own = start
+                if (k + 5 <= bt%first + bt%count) then
+                    if (is_upright(list, list%idx(k:k + 5), box, uv)) then
+                        area = pixels_between(box(1:2), box(3:4))
+                        call keep_inside(area, r, bt%clip)
+                        if (area(1) <= area(2) .and. area(3) <= area(4)) then
+                            call add_reals(own, box)
+                            call add_reals(own, uv)
+                            call add_reals(own, list%verts(5:8, list%idx(k) + 1))
+                            call add_item(r%items, UPRIGHT, b, k, area)
+                            call add_picture(r, bt%texture, area, bt%clip, own, box, uv, &
+                                all(list%verts(5:8, list%idx(k) + 1) >= 1.0))
+                        end if
+                        k = k + 6
+                        cycle
+                    end if
                 end if
-            end if
-            do c = k, k + 2
-                call add_reals(own, list%verts(:, list%idx(c) + 1))
+                area = triangle_area(list, list%idx(k:k + 2))
+                call keep_inside(area, r, bt%clip)
+                if (area(1) <= area(2) .and. area(3) <= area(4)) then
+                    do c = k, k + 2
+                        call add_reals(own, list%verts(:, list%idx(c) + 1))
+                    end do
+                    call add(own, r%textures(bt%texture)%newest)
+                    call add_item(r%items, GFX_TEXTURED, b, k, area)
+                    call add_to_tiles(r, area, NOTHING, bt%clip, own)
+                end if
+                k = k + 3
             end do
-            call add(own, r%textures(bt%texture)%newest)
-            area = triangle_area(list, list%idx(k:k + 2))
-            call keep_inside(area, r, bt%clip)
-            call add_to_tiles(sums, area, bt%clip, own)
-            k = k + 3
-        end do
+        end associate
     end subroutine sum_pictures
 
-    subroutine add_picture(t, sums, area, clip, own, box, uv)
+    subroutine add_picture(r, id, area, clip, own, box, uv, is_plain)
         !! For each tile the versions of the texels that it shows.
-        type(cpu_texture_t), intent(in) :: t
-        integer(int64), intent(inout) :: sums(:, :)
-        integer, intent(in) :: area(4), clip(4)
+        type(gfx_cpu_t), intent(inout) :: r
+        integer, intent(in) :: id, area(4), clip(4)
         integer(int64), intent(in) :: own
         real(c_float), intent(in) :: box(4), uv(4)
-        integer :: tx, ty, a, b, columns(2), rows(2)
+        logical, intent(in) :: is_plain ! no tint
+        integer :: tx, ty, a, b, columns(2), rows(2), inner_columns(2), inner_rows(2)
+        logical :: is_opaque
+        inner_columns = whole_tiles(area(1), area(2), r%width)
+        inner_rows = whole_tiles(area(3), area(4), r%height)
         do ty = area(3) / TILE, area(4) / TILE
             rows = texel_tiles(max(area(3), ty * TILE), min(area(4), (ty + 1) * TILE - 1), &
-                box(2), box(4), uv(2), uv(4), t%height)
+                box(2), box(4), uv(2), uv(4), r%textures(id)%height)
             do tx = area(1) / TILE, area(2) / TILE
                 columns = texel_tiles(max(area(1), tx * TILE), min(area(2), (tx + 1) * TILE - 1), &
-                    box(1), box(3), uv(1), uv(3), t%width)
-                call add(sums(tx + 1, ty + 1), own)
-                call add_clip(sums(tx + 1, ty + 1), clip, tx, ty)
+                    box(1), box(3), uv(1), uv(3), r%textures(id)%width)
+                if (is_plain .and. tx >= inner_columns(1) .and. tx <= inner_columns(2) .and. &
+                    ty >= inner_rows(1) .and. ty <= inner_rows(2)) then
+                    is_opaque = all(r%textures(id)%opaque(columns(1):columns(2), rows(1):rows(2)))
+                    if (is_opaque) call cover_tile(r, tx, ty)
+                end if
+                call add(r%sums(tx + 1, ty + 1), own)
+                call add_clip(r%sums(tx + 1, ty + 1), clip, tx, ty)
                 do b = rows(1), rows(2)
                     do a = columns(1), columns(2)
-                        call add(sums(tx + 1, ty + 1), t%version(a, b))
+                        call add(r%sums(tx + 1, ty + 1), r%textures(id)%version(a, b))
                     end do
                 end do
             end do
         end do
     end subroutine add_picture
+
+    ! --- rows of tiles ---------------------------------------------------------------
+
+    subroutine fill_bins(r)
+        !! Sorts the items into the rows of tiles that are painted: once to
+        !! count them, once to note them.
+        type(gfx_cpu_t), intent(inout) :: r
+        integer :: lowest(size(r%changed, 2)), next(size(r%changed, 2)), row, total
+        do row = 1, size(lowest)
+            lowest(row) = huge(1) ! nothing to paint
+            if (any(r%changed(:, row))) lowest(row) = minval(r%bottom(:, row), mask=r%changed(:, row))
+        end do
+        if (.not. allocated(r%bins%start)) allocate (r%bins%start(size(lowest) + 1))
+        if (size(r%bins%start) /= size(lowest) + 1) then
+            deallocate (r%bins%start)
+            allocate (r%bins%start(size(lowest) + 1))
+        end if
+        next = 0
+        call sort_items(r, lowest, next, .false.)
+        r%bins%start(1) = 1
+        do row = 1, size(lowest)
+            r%bins%start(row + 1) = r%bins%start(row) + next(row)
+            next(row) = r%bins%start(row)
+        end do
+        total = r%bins%start(size(lowest) + 1) - 1
+        if (allocated(r%bins%item)) then
+            if (size(r%bins%item) < total) deallocate (r%bins%item, r%bins%part)
+        end if
+        if (.not. allocated(r%bins%item)) allocate (r%bins%item(2 * total + 64), r%bins%part(2 * total + 64))
+        call sort_items(r, lowest, next, .true.)
+    end subroutine fill_bins
+
+    subroutine sort_items(r, lowest, next, is_noted)
+        type(gfx_cpu_t), intent(inout) :: r
+        integer, intent(in) :: lowest(:)
+        integer, intent(inout) :: next(:) ! of each row: number of items, or place of the next one
+        logical, intent(in) :: is_noted
+        integer :: i, k, id
+        do i = 1, r%items%count
+            if (r%items%kind(i) /= GFX_LAYER) then
+                call sort_item(r%bins, i, 0, r%items%box(3, i), r%items%box(4, i), lowest, next, is_noted)
+                cycle
+            end if
+            id = r%items%first(i)
+            associate (box => r%items%box(:, i), boxes => r%placed(id)%box)
+                do k = 1, size(boxes, 2)
+                    if (boxes(1, k) > box(2) .or. boxes(2, k) < box(1)) cycle
+                    call sort_item(r%bins, i, k, max(boxes(3, k), box(3)), min(boxes(4, k), box(4)), &
+                        lowest, next, is_noted)
+                end do
+            end associate
+        end do
+    end subroutine sort_items
+
+    subroutine sort_item(bins, i, k, y0, y1, lowest, next, is_noted)
+        type(bins_t), intent(inout) :: bins
+        integer, intent(in) :: i, k, y0, y1, lowest(:)
+        integer, intent(inout) :: next(:)
+        logical, intent(in) :: is_noted
+        integer :: row
+        if (y0 > y1) return
+        do row = y0 / TILE + 1, y1 / TILE + 1
+            if (i < lowest(row)) cycle
+            if (is_noted) then
+                bins%item(next(row)) = i
+                bins%part(next(row)) = k
+            end if
+            next(row) = next(row) + 1
+        end do
+    end subroutine sort_item
 
     pure function texel_tiles(p0, p1, x0, x1, u0, u1, n) result(tiles)
         !! First and last tile of the texels behind the pixels p0 to p1 of a
@@ -505,62 +744,63 @@ contains
 
     ! --- painting -------------------------------------------------------------------
 
-    subroutine render_row(r, list, ty, changed)
+    subroutine render_row(r, list, ty)
+        !! Neighbouring changed tiles that begin with the same item together.
         type(gfx_cpu_t), intent(inout) :: r
         type(gfx_list_t), intent(in) :: list
         integer, intent(in) :: ty
-        logical, intent(in) :: changed(:)
         integer :: first, last
         last = 0
         do
-            call next_run(changed, first, last)
-            if (first == 0) return
-            call render_part(r, list, (first - 1) * TILE, min(r%width, last * TILE) - 1, &
-                (ty - 1) * TILE, min(r%height, ty * TILE) - 1)
+            first = last + 1
+            do while (first <= size(r%changed, 1))
+                if (r%changed(first, ty)) exit
+                first = first + 1
+            end do
+            if (first > size(r%changed, 1)) return
+            last = first
+            do while (last < size(r%changed, 1))
+                if (.not. r%changed(last + 1, ty) .or. r%bottom(last + 1, ty) /= r%bottom(first, ty)) exit
+                last = last + 1
+            end do
+            call render_part(r, list, ty, r%bottom(first, ty), [(first - 1) * TILE, &
+                min(r%width, last * TILE) - 1, (ty - 1) * TILE, min(r%height, ty * TILE) - 1])
         end do
     end subroutine render_row
 
-    subroutine render_part(r, list, column0, column1, row0, row1)
-        !! The whole list, drawn into this rectangle only.
+    subroutine render_part(r, list, row, bottom, part)
+        !! The items of a row of tiles from `bottom` on, drawn into this part only.
         type(gfx_cpu_t), intent(inout) :: r
         type(gfx_list_t), intent(in) :: list
-        integer, intent(in) :: column0, column1, row0, row1
-        integer :: b, k, clip(4), top, bottom, left, right
-        call fill_area(r, colour_pixel(real(list%clear)), column0, column1, row0, row1)
-        do b = 1, list%nbatches
-            associate (bt => list%batches(b))
-                if (bt%count <= 0 .or. bt%clip(3) <= 0 .or. bt%clip(4) <= 0) cycle
-                top = max(bt%clip(2), row0)
-                bottom = min(bt%clip(2) + bt%clip(4) - 1, row1)
-                left = max(bt%clip(1), column0)
-                right = min(bt%clip(1) + bt%clip(3) - 1, column1)
-                if (bottom < top .or. right < left) cycle
-                clip = [left, top, right - left + 1, bottom - top + 1]
-                select case (bt%kind)
+        integer, intent(in) :: row, bottom, part(4)
+        integer :: i, j, k, id, area(4)
+        if (bottom == 0) call fill_area(r, colour_pixel(real(list%clear)), part(1), part(2), part(3), part(4))
+        do j = r%bins%start(row), r%bins%start(row + 1) - 1
+            i = r%bins%item(j)
+            if (i < bottom) cycle
+            area(1) = max(r%items%box(1, i), part(1))
+            area(2) = min(r%items%box(2, i), part(2))
+            if (area(1) > area(2)) cycle
+            area(3) = max(r%items%box(3, i), part(3))
+            area(4) = min(r%items%box(4, i), part(4))
+            k = r%items%first(i)
+            associate (bt => list%batches(r%items%batch(i)))
+                select case (r%items%kind(i))
                 case (GFX_SHAPES)
-                    do k = bt%first + 1, bt%first + bt%count
-                        call draw_shape(r, list%shapes(:, k), clip, bt%view)
-                    end do
+                    call draw_shape(r, list%shapes(:, k), area, bt%view)
                 case (GFX_LAYER)
-                    if (.not. allocated(r%layers)) cycle
-                    if (bt%layer > size(r%layers)) cycle
-                    do k = 1, min(bt%count, r%layers(bt%layer)%count)
-                        call draw_shape(r, r%layers(bt%layer)%shapes(:, k), clip, bt%view)
-                    end do
+                    id = k
+                    k = r%bins%part(j)
+                    if (k > bt%count) cycle
+                    associate (box => r%placed(id)%box(:, k))
+                        area = [max(area(1), box(1)), min(area(2), box(2)), max(area(3), box(3)), min(area(4), box(4))]
+                    end associate
+                    if (area(1) <= area(2) .and. area(3) <= area(4)) &
+                        call draw_shape(r, r%layers(bt%layer)%shapes(:, k), area, bt%view)
+                case (UPRIGHT)
+                    call draw_picture(r, list, list%idx(k:k + 5), bt%texture, bt%linear, area)
                 case (GFX_TEXTURED)
-                    k = bt%first + 1
-                    do while (k <= bt%first + bt%count)
-                        if (k + 5 <= bt%first + bt%count) then
-                            if (try_draw_quad(r, list, list%idx(k:k + 5), bt%texture, bt%linear, &
-                                clip)) then
-                                k = k + 6
-                                cycle
-                            end if
-                        end if
-                        call draw_triangle(r, list, list%idx(k:k + 2), bt%texture, bt%linear, &
-                            clip)
-                        k = k + 3
-                    end do
+                    call draw_triangle(r, list, list%idx(k:k + 2), bt%texture, bt%linear, area)
                 end select
             end associate
         end do
@@ -620,91 +860,166 @@ contains
         call row_pairs(b - a + 1, pairs(a:b), c)
     end subroutine paint_run
 
-    subroutine draw_shape(r, s, clip, view)
-        !! shape.vert's quad and shape.frag's coverage. Each row has a middle
-        !! part of one colour, which needs no coverage, and edges beside it.
+    subroutine draw_shape(r, s, area, view)
+        !! shape.vert's quad and shape.frag's coverage.
         type(gfx_cpu_t), intent(inout) :: r
         real(c_float), intent(in) :: s(16), view(12)
-        integer, intent(in) :: clip(4)
-        real :: geo(4), fill(4), stroke(4), p(4), centre
-        integer :: kind, area(4), y, x0, x1, m0, m1
-        geo = s(1:4)
-        fill = s(5:8)
-        stroke = s(9:12)
-        p = s(13:16)
-        kind = nint(p(3))
-        area = shape_area(s, view)
-        call keep_inside(area, r, clip)
-        if (area(1) > area(2) .or. area(3) > area(4)) return
-        select case (kind)
+        integer, intent(in) :: area(4)
+        real :: ends(4), width
+        integer(int32) :: fill
+        select case (nint(s(15)))
         case (GFX_RECT)
-            if (p(4) <= 0.5 .and. p(1) <= 0.0 .and. p(2) <= 0.0) then
-                call fill_area(r, colour_pixel(premul(fill, 1.0)), area(1), area(2), area(3), area(4))
-                return
+            fill = colour_pixel(premul(s(5:8), 1.0))
+            if (s(16) > 0.5) then
+                call draw_checker(r, area, fill, colour_pixel(premul(s(9:12), 1.0)))
+            else if (s(13) <= 0.0 .and. s(14) <= 0.0) then
+                call fill_area(r, fill, area(1), area(2), area(3), area(4))
+            else
+                call draw_box(r, area, s(1:4), max(s(13), 0.0), max(s(14), 0.0), fill, &
+                    colour_pixel(premul(s(9:12), 1.0)))
             end if
         case (GFX_LINE)
-            geo = [view(5) * s(1:2) + view(6:7), view(5) * s(3:4) + view(6:7)]
-            p(2) = p(2) * merge(view(10), 1.0_c_float, p(4) > 0.5)
+            ends = [view(5) * s(1:2) + view(6:7), view(5) * s(3:4) + view(6:7)]
+            width = s(14)
+            if (s(16) > 0.5) width = width * view(10)
+            call draw_line(r, area, ends, 0.5 * width, s(5:8), s(9:12))
         case default
-            geo = [view(5) * s(1:2) + view(6:7), 0.5 * disc_size(s, view), 0.0]
+            call draw_disc(r, area, view(5) * s(1:2) + view(6:7), 0.5 * disc_size(s, view), &
+                colour_pixel(premul(s(5:8), 1.0)))
         end select
+    end subroutine draw_shape
+
+    subroutine draw_checker(r, area, even, odd)
+        type(gfx_cpu_t), intent(inout), target :: r
+        integer, intent(in) :: area(4)
+        integer(int32), intent(in) :: even, odd
+        integer(int32), pointer, contiguous :: frame(:, :)
+        integer :: x, y
+        call c_f_pointer(c_loc(r%rgba), frame, [r%width, r%height])
         do y = area(3), area(4)
-            x0 = area(1)
-            x1 = area(2)
-            m0 = x1 + 1
-            m1 = x1
-            centre = 0.0
-            select case (kind)
-            case (GFX_RECT)
-                if (p(4) <= 0.5) call box_row(geo, p, y, centre, m0, m1)
-            case (GFX_LINE)
-                call line_row(geo, p(2), y, x0, x1)
-                m0 = x1 + 1
-                m1 = x1
-            case default
-                call disc_row(geo, y, centre, x0, x1, m0, m1)
-            end select
-            m0 = max(m0, x0)
-            m1 = min(m1, x1)
-            if (m0 > m1) then
-                call shade_run(x0, x1)
-            else
-                call shade_run(x0, m0 - 1)
-                call paint_run(r, colour_pixel(shade(kind, [centre, y + 0.5], geo, fill, stroke, p, 0, y)), &
-                    m0, m1, y)
-                call shade_run(m1 + 1, x1)
+            do x = area(1), area(2)
+                frame(x + 1, y + 1) = over(merge(even, odd, mod(x + y, 2) == 0), frame(x + 1, y + 1))
+            end do
+        end do
+    end subroutine draw_checker
+
+    subroutine draw_box(r, area, box, corner, border, fill, stroke)
+        !! A rectangle with round corners and a border. The colour of a pixel
+        !! follows from its distance to the edge. Each row has a middle part of
+        !! one colour. Rows between the corners are all alike, so the colours
+        !! at their ends are computed once.
+        type(gfx_cpu_t), intent(inout), target :: r
+        integer, intent(in) :: area(4)
+        real, intent(in) :: box(4), corner, border
+        integer(int32), intent(in) :: fill, stroke
+        integer(int32), pointer, contiguous :: frame(:, :)
+        integer(int32) :: ends(area(2) - area(1) + 1), middle
+        real :: half(2), centre(2), radius, deep, reach, dy
+        integer :: y, m0, m1
+        logical :: is_straight, is_known
+        call c_f_pointer(c_loc(r%rgba), frame, [r%width, r%height])
+        half = 0.5 * box(3:4)
+        centre = box(1:2) + half
+        radius = min(corner, half(1), half(2))
+        deep = min(radius - border - 0.5, 0.0) ! from here on inwards all is fill
+        is_known = .false.
+        m0 = 0
+        m1 = -1
+        middle = 0
+        do y = area(3), area(4)
+            ! Distances are counted from the centres of the corners.
+            dy = abs(y + 0.5 - centre(2)) - half(2) + radius
+            is_straight = dy <= deep
+            if (.not. (is_straight .and. is_known)) then
+                reach = min(dy, 0.0)
+                if (is_straight) reach = deep
+                reach = reach + half(1) - radius - ROUNDING
+                m0 = max(ceiling(centre(1) - reach - 0.5), area(1))
+                m1 = min(floor(centre(1) + reach - 0.5), area(2))
+                if (reach < 0.0 .or. m0 > m1) then
+                    m0 = area(2) + 1
+                    m1 = area(2)
+                end if
+                middle = box_colour(-half(1) + radius, dy, radius, border, fill, stroke)
+                call end_colours(area(1), m0 - 1)
+                call end_colours(m1 + 1, area(2))
+                is_known = is_straight
             end if
+            call paint_ends(area(1), m0 - 1)
+            call paint_run(r, middle, m0, m1, y)
+            call paint_ends(m1 + 1, area(2))
         end do
     contains
-        subroutine shade_run(from, to)
+        subroutine end_colours(from, to)
             integer, intent(in) :: from, to
             integer :: x
             do x = from, to
-                call blend(r, x, y, shade(kind, [x + 0.5, y + 0.5], geo, fill, stroke, p, x, y))
+                ends(x - area(1) + 1) = box_colour(abs(x + 0.5 - centre(1)) - half(1) + radius, dy, &
+                    radius, border, fill, stroke)
             end do
-        end subroutine shade_run
-    end subroutine draw_shape
+        end subroutine end_colours
+        subroutine paint_ends(from, to)
+            integer, intent(in) :: from, to
+            integer :: x
+            do x = from, to
+                frame(x + 1, y + 1) = over(ends(x - area(1) + 1), frame(x + 1, y + 1))
+            end do
+        end subroutine paint_ends
+    end subroutine draw_box
 
-    pure subroutine box_row(geo, p, y, centre, m0, m1)
-        !! The part of a row in which round_box does not depend on x, or is so
-        !! far inside that the colour is that of the fill.
-        real, intent(in) :: geo(4), p(4)
-        integer, intent(in) :: y
-        real, intent(out) :: centre
-        integer, intent(out) :: m0, m1
-        real :: half(2), radius, dy, deep, reach
-        half = 0.5 * geo(3:4)
-        radius = min(p(1), min(half(1), half(2)))
-        centre = geo(1) + half(1)
-        dy = abs(y + 0.5 - geo(2) - half(2)) - half(2) + radius
-        deep = radius - max(p(2), 0.0) - 0.5
-        reach = min(dy, 0.0)
-        if (dy <= min(deep, 0.0)) reach = min(deep, 0.0)
-        reach = reach + half(1) - radius - ROUNDING
-        m0 = ceiling(centre - reach - 0.5)
-        m1 = floor(centre + reach - 0.5)
-        if (reach < 0.0) m1 = m0 - 1
-    end subroutine box_row
+    pure integer(int32) function box_colour(dx, dy, radius, border, fill, stroke) result(c)
+        real, intent(in) :: dx, dy, radius, border
+        integer(int32), intent(in) :: fill, stroke
+        real :: d
+        if (dx > 0.0 .and. dy > 0.0) then
+            d = sqrt(dx * dx + dy * dy) - radius
+        else
+            d = max(dx, dy) - radius
+        end if
+        if (border > 0.0) then
+            c = mixed(fill, stroke, in_255ths(0.5 - d - border), in_255ths(0.5 - d))
+        else
+            c = mixed(fill, fill, in_255ths(0.5 - d), in_255ths(0.5 - d))
+        end if
+    end function box_colour
+
+    pure integer function in_255ths(v) result(k)
+        !! 0..1 as 0..255, rounded.
+        real, intent(in) :: v
+        k = int(max(0.0, min(1.0, v)) * 255.0 + 0.5)
+    end function in_255ths
+
+    subroutine draw_line(r, area, ends, half, first, second)
+        !! A line with round ends and a colour that changes along it.
+        type(gfx_cpu_t), intent(inout), target :: r
+        integer, intent(in) :: area(4)
+        real, intent(in) :: ends(4), half, first(4), second(4)
+        integer(int32), pointer, contiguous :: frame(:, :)
+        integer(int32) :: colour
+        real :: ax, ay, px, py, t, d, square
+        integer :: x, y, x0, x1
+        logical :: is_uniform
+        call c_f_pointer(c_loc(r%rgba), frame, [r%width, r%height])
+        ax = ends(3) - ends(1)
+        ay = ends(4) - ends(2)
+        square = max(ax * ax + ay * ay, 1e-6)
+        is_uniform = all(first == second)
+        colour = colour_pixel(premul(first, 1.0))
+        do y = area(3), area(4)
+            x0 = area(1)
+            x1 = area(2)
+            call line_row(ends, 2.0 * half, y, x0, x1)
+            py = y + 0.5 - ends(2)
+            do x = x0, x1
+                px = x + 0.5 - ends(1)
+                t = max(0.0, min(1.0, (px * ax + py * ay) / square))
+                d = 0.5 + half - sqrt((px - t * ax)**2 + (py - t * ay)**2)
+                if (d <= 0.0) cycle
+                if (.not. is_uniform) colour = colour_pixel(premul(first + (second - first) * t, 1.0))
+                frame(x + 1, y + 1) = over(mixed(colour, colour, in_255ths(d), in_255ths(d)), frame(x + 1, y + 1))
+            end do
+        end do
+    end subroutine draw_line
 
     pure subroutine line_row(geo, width, y, x0, x1)
         !! Takes away the pixels of a row that are too far from the line.
@@ -715,79 +1030,52 @@ contains
         ab = geo(3:4) - geo(1:2)
         if (abs(ab(2)) < 1e-3) return
         middle = geo(1) + (y + 0.5 - geo(2)) * ab(1) / ab(2)
-        reach = (0.5 * width + 1.0) * norm2(ab) / abs(ab(2)) + 1.0
+        reach = (0.5 * width + 1.0) * sqrt(ab(1)**2 + ab(2)**2) / abs(ab(2)) + 1.0
         if (abs(middle) + reach > 1e8) return
         x0 = max(x0, floor(middle - reach))
         x1 = min(x1, ceiling(middle + reach))
     end subroutine line_row
 
-    pure subroutine disc_row(geo, y, centre, x0, x1, m0, m1)
-        real, intent(in) :: geo(4)
-        integer, intent(in) :: y
-        real, intent(out) :: centre
-        integer, intent(inout) :: x0, x1
-        integer, intent(out) :: m0, m1
+    subroutine draw_disc(r, area, centre, radius, colour)
+        type(gfx_cpu_t), intent(inout), target :: r
+        integer, intent(in) :: area(4)
+        real, intent(in) :: centre(2), radius
+        integer(int32), intent(in) :: colour
+        integer(int32), pointer, contiguous :: frame(:, :)
         real :: dy, reach
-        centre = geo(1)
-        dy = y + 0.5 - geo(2)
-        reach = sqrt(max((geo(3) + 1.0)**2 - dy**2, 0.0)) + 1.0
-        x0 = max(x0, floor(centre - reach))
-        x1 = min(x1, ceiling(centre + reach))
-        m0 = x1 + 1
-        m1 = x1
-        if (geo(3) - 0.5 <= abs(dy)) return
-        reach = sqrt((geo(3) - 0.5)**2 - dy**2) - ROUNDING
-        m0 = ceiling(centre - reach - 0.5)
-        m1 = floor(centre + reach - 0.5)
-    end subroutine disc_row
-
-    function shade(kind, px, geo, fill, stroke, p, ix, iy) result(o)
-        !! shape.frag: premultiplied colour of one fragment.
-        integer, intent(in) :: kind, ix, iy
-        real, intent(in) :: px(2), geo(4), fill(4), stroke(4), p(4)
-        real :: o(4), half(2), d, outer, inner, ab(2), t, r, bw
-        select case (kind)
-        case (GFX_RECT)
-            if (p(4) > 0.5) then
-                if (mod(ix + iy, 2) == 0) then
-                    o = premul(fill, 1.0)
-                else
-                    o = premul(stroke, 1.0)
+        integer :: y, x0, x1, m0, m1
+        call c_f_pointer(c_loc(r%rgba), frame, [r%width, r%height])
+        do y = area(3), area(4)
+            dy = y + 0.5 - centre(2)
+            if (abs(dy) >= radius + 0.5) cycle
+            reach = sqrt((radius + 0.5)**2 - dy**2) + 1.0
+            x0 = max(area(1), floor(centre(1) - reach))
+            x1 = min(area(2), ceiling(centre(1) + reach))
+            m0 = x1 + 1
+            m1 = x1
+            if (radius - 0.5 > abs(dy)) then
+                reach = sqrt((radius - 0.5)**2 - dy**2) - ROUNDING
+                m0 = max(ceiling(centre(1) - reach - 0.5), x0)
+                m1 = min(floor(centre(1) + reach - 0.5), x1)
+                if (m0 > m1) then
+                    m0 = x1 + 1
+                    m1 = x1
                 end if
-                return
             end if
-            r = p(1)
-            bw = p(2)
-            if (r <= 0.0 .and. bw <= 0.0) then
-                o = premul(fill, 1.0)
-                return
-            end if
-            half = 0.5 * geo(3:4)
-            d = round_box(px - (geo(1:2) + half), half, min(r, min(half(1), half(2))))
-            outer = clamp01(0.5 - d)
-            if (bw > 0.0) then
-                inner = clamp01(0.5 - (d + bw))
-            else
-                inner = outer
-            end if
-            o = premul(fill, inner) + premul(stroke, outer - inner)
-        case (GFX_LINE)
-            ab = geo(3:4) - geo(1:2)
-            t = clamp01(dot_product(px - geo(1:2), ab) / max(dot_product(ab, ab), 1e-6))
-            d = norm2(px - geo(1:2) - t * ab) - 0.5 * p(2)
-            o = premul(fill + (stroke - fill) * t, clamp01(0.5 - d))
-        case default
-            d = norm2(px - geo(1:2)) - geo(3)
-            o = premul(fill, clamp01(0.5 - d))
-        end select
-    end function shade
-
-    pure real function round_box(q, half, r)
-        real, intent(in) :: q(2), half(2), r
-        real :: d(2)
-        d = abs(q) - half + r
-        round_box = norm2(max(d, 0.0)) + min(max(d(1), d(2)), 0.0) - r
-    end function round_box
+            call paint_edge(x0, m0 - 1)
+            call paint_run(r, colour, m0, m1, y)
+            call paint_edge(m1 + 1, x1)
+        end do
+    contains
+        subroutine paint_edge(from, to)
+            integer, intent(in) :: from, to
+            integer :: x, k
+            do x = from, to
+                k = in_255ths(0.5 + radius - sqrt((x + 0.5 - centre(1))**2 + dy**2))
+                if (k > 0) frame(x + 1, y + 1) = over(mixed(colour, colour, k, k), frame(x + 1, y + 1))
+            end do
+        end subroutine paint_edge
+    end subroutine draw_disc
 
     pure function premul(c, coverage) result(o)
         real, intent(in) :: c(4), coverage
@@ -795,38 +1083,24 @@ contains
         o = [c(1:3) * c(4), c(4)] * coverage
     end function premul
 
-    pure real function clamp01(v)
-        real, intent(in) :: v
-        clamp01 = max(0.0, min(1.0, v))
-    end function clamp01
-
-    logical function try_draw_quad(r, list, qidx, texture, linear, clip) result(handled)
-        !! Fast path for axis-aligned textured quads (glyphs and images), with
-        !! draw_triangle's top-left rule. Texels at their own size are read in
+    subroutine draw_picture(r, list, qidx, texture, linear, area)
+        !! An axis-aligned textured quad, as glyphs and images are. Texels at their own size are read in
         !! place, others sampled into a row first.
         type(gfx_cpu_t), intent(inout), target :: r
         type(gfx_list_t), intent(in) :: list
         integer(c_int32_t), intent(in) :: qidx(6)
-        integer, intent(in) :: texture, clip(4)
+        integer, intent(in) :: texture, area(4)
         logical, intent(in) :: linear
         integer(int32), pointer, contiguous :: frame(:, :), tex(:, :)
         type(tint_t) :: tint
-        integer :: area(4), w, h, shift(2)
+        integer :: w, h, shift(2)
         real(c_float) :: box(4), uv(4)
         real :: col(4), base(2), step(2)
         logical :: at_own_size
 
-        handled = .false.
         if (.not. is_upright(list, qidx, box, uv)) return
-        if (.not. allocated(r%textures)) return
-        if (texture < 1 .or. texture > size(r%textures)) return
         w = r%textures(texture)%width
         h = r%textures(texture)%height
-        if (w <= 0 .or. h <= 0) return
-        handled = .true.
-        area = pixels_between(box(1:2), box(3:4))
-        call keep_inside(area, r, clip)
-        if (area(1) > area(2) .or. area(3) > area(4)) return
         col = list%verts(5:8, qidx(1) + 1)
         if (col(4) <= 0.0) return
         tint%straight = nint(max(0.0, min(1.0, col)) * 255.0)
@@ -847,7 +1121,7 @@ contains
         else
             call paint_samples(frame, tex, tint, linear, area, box(1:2), uv(1:2) * real([w, h]), step)
         end if
-    end function try_draw_quad
+    end subroutine draw_picture
 
     subroutine paint_texels(frame, tex, opaque, tint, shift, area)
         !! Texel (x, y) + shift for each pixel.
@@ -951,22 +1225,19 @@ contains
         end do
     end subroutine mix_row
 
-    subroutine draw_triangle(r, list, tri, texture, linear, clip)
+    subroutine draw_triangle(r, list, tri, texture, linear, box)
         !! textured.frag over one triangle: colour times texel, premultiplied.
         type(gfx_cpu_t), intent(inout) :: r
         type(gfx_list_t), intent(in) :: list
         integer(c_int32_t), intent(in) :: tri(3)
-        integer, intent(in) :: texture, clip(4)
+        integer, intent(in) :: texture, box(4)
         logical, intent(in) :: linear
         real :: v(2, 3), uv(2, 3), col(4), area, w(3), px(2), tex(4), c(4)
-        integer :: box(4), x, y, k
+        integer :: x, y, k
         do k = 1, 3
             v(:, k) = list%verts(1:2, tri(k) + 1)
             uv(:, k) = list%verts(3:4, tri(k) + 1)
         end do
-        box = triangle_area(list, tri)
-        call keep_inside(box, r, clip)
-        if (box(1) > box(2) .or. box(3) > box(4)) return
         col = list%verts(5:8, tri(1) + 1)
         area = edge(v(:, 1), v(:, 2), v(:, 3))
         if (area == 0.0) return

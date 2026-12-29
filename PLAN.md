@@ -14,22 +14,25 @@ One picture of 1920 x 1080, one core of a Ryzen 9 5950X, milliseconds:
 
 | Work | ffc before | ffc | gfortran `-O2` | flang `-O3`, AVX2 |
 |---|---:|---:|---:|---:|
-| opaque area | 1.9 | 1.0 | 0.2 | 0.2 |
-| translucent area | 227 | 6.6 | 1.8 | 0.6 |
-| rounded rectangle over all | 1493 | 28 | 1.3 | 6.8 |
-| opaque picture in its own size | 1.8 | 1.5 | 0.3 | 0.3 |
+| opaque area | 1.9 | 0.6 | 0.1 | 0.1 |
+| translucent area | 227 | 6.8 | 1.8 | 0.6 |
+| rounded rectangle over all | 1493 | 9.4 | 0.4 | 0.2 |
+| opaque picture in its own size | 1.8 | 3.0 | 0.3 | 0.3 |
 | translucent picture in its own size | 313 | 45 | 11 | 6.4 |
-| picture scaled smoothly | 623 | 53 | 15 | 11 |
-| 1,000 translucent rounded rectangles | | 788 | | 255 |
+| picture scaled smoothly | 623 | 51 | 15 | 11 |
+| 10,000 letters | | 55 | 4.5 | 10 |
+| 1,000 translucent rounded rectangles | | 58 | 10 | 6.6 |
+| the same below an opaque one | | 2.0 | 0.2 | 0.2 |
+| one small change among them | | 1.6 | 0.1 | 0.1 |
 
-"before" is the painter with real numbers, until December 2026.
+"before" is the painter with real numbers, until December 2026. What is left between ffc and the others is the task of [fortback](https://github.com/lazy-fortran/fortback/blob/main/PLAN.md).
 
 ## Steps
 
 - [x] **G1 Rows of integers.** All painting ends in five loops over a row: one colour, translucent colour, colour through coverage, pixels over pixels, copy. Four channels stand in one 64-bit integer, rounded
       exactly as division by 255. Rounded rectangles, lines and discs compute coverage only at their edges. Done when each case above is at least five times faster with ffc, none is slower with gfortran, and CPU
       and GPU agree as before.
-- [ ] **G2 Elements in tiles.** Boxes of all elements as arrays of their own, element numbers sorted into rows of tiles, memory of the last picture used again. A tile starts with the last opaque element that covers it
+- [x] **G2 Elements in tiles.** Boxes of all elements as arrays of their own, element numbers sorted into rows of tiles, memory of the last picture used again. A tile starts with the last opaque element that covers it
       wholly, and what lies below does not count as a change. Done when 1,000 hidden shapes cost less than a tenth of 1,000 visible ones.
 - [ ] **G3 Scrolling.** Tiles whose content only moved are copied. As in [tinybrowser](https://github.com/tinybrowser-dev/tinybrowser/pull/937). Done when scrolling a page by one line repaints
       only the new line.

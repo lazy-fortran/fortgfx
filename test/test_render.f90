@@ -44,6 +44,8 @@ program test_render
     call check_transparent_tile()
     call check_changed_tiles()
     call check_small_change()
+    call check_covered()
+    call check_layer_twice()
     call check_moved_clip()
 
     call get_environment_variable("FORTGFX_REQUIRE_GPU", need)
@@ -252,6 +254,47 @@ contains
             end select
         end do
     end subroutine check_small_change
+
+    subroutine check_layer_twice()
+        !! The same layer in two views in one list.
+        type(gfx_cpu_t) :: r
+        type(gfx_list_t) :: l
+        real(c_float) :: shapes(16, 1), view(12)
+        shapes(:, 1) = [20.0, 20.0, 10.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0]
+        call cpu_layer_set(r, 1, shapes, 1)
+        call gfx_list_reset(l, 300, 200, [0.0, 0.0, 0.0, 1.0])
+        view = [300.0, 200.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0]
+        call gfx_add_layer(l, [0, 0, 300, 200], 1, 1, view)
+        view(6:7) = [200.0, 100.0]
+        call gfx_add_layer(l, [0, 0, 300, 200], 1, 1, view)
+        call cpu_render(r, l)
+        call check(all(rgb(r%rgba, 20, 20) == [255, 0, 0]) .and. all(rgb(r%rgba, 220, 120) == [255, 0, 0]), &
+            "one layer in two places")
+    end subroutine check_layer_twice
+
+    subroutine check_covered()
+        !! A change below an opaque window with round corners paints only what
+        !! can be seen, and it is there when the window goes.
+        type(gfx_cpu_t) :: r, new
+        type(gfx_list_t) :: l
+        integer :: k
+        do k = 1, 4
+            call gfx_list_reset(l, 640, 480, [0.0, 0.0, 0.0, 1.0])
+            call gfx_add_shape(l, [0, 0, 640, 480], [200.0, 200.0, 40.0, 40.0], &
+                [merge(1.0, 0.0, k == 1), 1.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0])
+            if (k == 3) call gfx_add_shape(l, [0, 0, 640, 480], [90.0, 90.0, 40.0, 40.0], &
+                [1.0, 1.0, 1.0, 0.5], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0])
+            if (k < 4) call gfx_add_shape(l, [0, 0, 640, 480], [100.0, 100.0, 400.0, 300.0], &
+                [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0], [12.0, 1.0, 0.0, 0.0])
+            call cpu_render(r, l)
+            if (k == 2) call check(r%nareas == 0, "a change below an opaque window paints nothing")
+            if (k == 3) call check(r%nareas > 0, "a change that looks out below its corner is painted")
+            new = gfx_cpu_t()
+            call cpu_render(new, l)
+            call check(all(r%rgba == new%rgba), "as painted from nothing")
+        end do
+        call check(all(rgb(r%rgba, 220, 220) == [0, 255, 0]), "what was covered is there with its last colour")
+    end subroutine check_covered
 
     subroutine check_uploads_between_frames()
         !! Texture uploads made right after a frame is submitted, while the GPU

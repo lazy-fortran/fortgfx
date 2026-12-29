@@ -69,22 +69,25 @@ contains
         case (3)
             call gfx_add_shape(list, ALL, whole, tone, [1.0, 1.0, 1.0, 1.0], [12.0, 1.0, 0.0, 0.0])
         case (4)
-            call quad(opaque, .false., whole, 1.0, [1.0, 1.0, 1.0, 1.0])
+            call quad(opaque, .false., whole + [i, 0.0, 0.0, 0.0], 1.0, [1.0, 1.0, 1.0, 1.0])
         case (5)
             call quad(clear, .false., whole, 1.0, [1.0, 1.0, 1.0, 1.0])
         case (6)
-            call quad(opaque, .true., whole, 0.7, [1.0, 1.0, 1.0, 1.0])
+            call quad(opaque, .true., whole + [i, 0.0, 0.0, 0.0], 0.7, [1.0, 1.0, 1.0, 1.0])
         case (7)
             do k = 0, 9999
                 call quad(letters, .false., [real(mod(k, 200) * 9), real(k / 200 * 18), 8.0, 16.0], 0.0, tone)
             end do
         case (8, 9, 10)
+            if (c == 10) then
+                list%clear = [0.1, 0.1, 0.1, 1.0]
+                tone(2) = 0.5
+            end if
             do k = 0, 999
                 call gfx_add_shape(list, ALL, [real(mod(k, 40) * 48), real(k / 40 * 43), 90.0, 70.0], &
                     [tone(1), mod(k, 9) / 9.0, merge(0.5, i / 10.0, c == 10), 0.8], tone, [6.0, 1.0, 0.0, 0.0])
             end do
             if (c == 9) call gfx_add_shape(list, ALL, whole, [0.5, 0.5, 0.5, 1.0], tone, [0.0, 0.0, 0.0, 0.0])
-            if (c == 10) list%clear = [0.1, 0.1, 0.1, 1.0]
             if (c == 10) call gfx_add_shape(list, ALL, [700.0 + i, 500.0, 2.0, 18.0], tone, tone, [0.0, 0.0, 0.0, 0.0])
         end select
     end subroutine scene
