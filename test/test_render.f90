@@ -40,6 +40,7 @@ program test_render
     call cpu_render(cpu, list)
     call check_cpu_pixels()
     call check_band_seams()
+    call check_own_size()
 
     call get_environment_variable("FORTGFX_REQUIRE_GPU", need)
     if (gpu_open_offscreen(gpu, W, H)) then
@@ -167,6 +168,43 @@ contains
             112.0, 50.0, 112.0], [2, 4]), reshape([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], &
             [2, 4]), [1.0, 1.0, 1.0, 0.8])
     end subroutine build
+
+    subroutine check_own_size()
+        !! A picture at its own size is copied. A tint too weak to change any
+        !! value takes the way through the sampler, which gives the same pixels.
+        type(gfx_list_t) :: l
+        type(gfx_cpu_t) :: c
+        integer(int8) :: picture(4, 50, 70), copied(4, 80, 100)
+        integer :: k, x, y, t
+        logical :: linear
+        do y = 1, 70
+            do x = 1, 50
+                picture(:, x, y) = int([5 * x, 3 * y, x + y, merge(255, 7 * x * y, y > 40)], int8)
+            end do
+        end do
+        t = cpu_texture_create(c, 50, 70)
+        call cpu_texture_update(c, t, 0, 0, picture)
+        do k = 0, 1
+            linear = k == 1
+            call own_size(l, t, linear, 1.0)
+            call cpu_render(c, l)
+            copied = c%rgba
+            call check(all(copied(:, 15:30, 70) == picture(:, 9:24, 51)), "each texel at its pixel")
+            call own_size(l, t, linear, 1.0 - 1e-6)
+            call cpu_render(c, l)
+            call check(all(c%rgba == copied), "copied as sampled")
+        end do
+    end subroutine check_own_size
+
+    subroutine own_size(l, texture, linear, tint)
+        type(gfx_list_t), intent(inout) :: l
+        integer, intent(in) :: texture
+        logical, intent(in) :: linear
+        real, intent(in) :: tint
+        call gfx_list_reset(l, 80, 100, [0.2, 0.5, 0.75, 1.0])
+        call gfx_add_quad(l, [10, 25, 30, 60], texture, linear, reshape([6.0, 19.0, 56.0, 19.0, 56.0, 89.0, 6.0, &
+            89.0], [2, 4]), reshape([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], [2, 4]), [tint, tint, tint, 1.0])
+    end subroutine own_size
 
     subroutine check_band_seams()
         !! Frames are drawn in bands of rows. Moving the content down by 13 rows
