@@ -461,18 +461,31 @@ contains
         type(gfx_cpu_t), intent(inout) :: r
         integer, intent(in) :: area(4), opaque(4), clip(4)
         integer(int64), intent(in) :: own
-        integer :: tx, ty, columns(2), rows(2)
-        columns = [1, 0]
-        rows = [1, 0]
+        integer :: tx, ty, x0, x1, y0, y1, columns(2), rows(2)
+        x0 = area(1) / TILE
+        x1 = area(2) / TILE
+        y0 = area(3) / TILE
+        y1 = area(4) / TILE
         if (opaque(1) <= opaque(2) .and. opaque(3) <= opaque(4)) then
             columns = whole_tiles(opaque(1), opaque(2), r%width)
             rows = whole_tiles(opaque(3), opaque(4), r%height)
-        end if
-        do ty = area(3) / TILE, area(4) / TILE
-            do tx = area(1) / TILE, area(2) / TILE
-                if (tx >= columns(1) .and. tx <= columns(2) .and. ty >= rows(1) .and. ty <= rows(2)) &
+            do ty = max(rows(1), y0), min(rows(2), y1)
+                do tx = max(columns(1), x0), min(columns(2), x1)
                     call cover_tile(r, tx, ty)
+                end do
+            end do
+        end if
+        do ty = y0, y1
+            do tx = x0, x1
                 call add(r%sums(tx + 1, ty + 1), own)
+            end do
+        end do
+        columns = whole_tiles(max(clip(1), 0), min(clip(1) + clip(3), r%width) - 1, r%width)
+        rows = whole_tiles(max(clip(2), 0), min(clip(2) + clip(4), r%height) - 1, r%height)
+        if (x0 >= columns(1) .and. x1 <= columns(2) .and. y0 >= rows(1) .and. y1 <= rows(2)) return
+        do ty = y0, y1
+            do tx = x0, x1
+                if (tx >= columns(1) .and. tx <= columns(2) .and. ty >= rows(1) .and. ty <= rows(2)) cycle
                 call add_clip(r%sums(tx + 1, ty + 1), clip, tx, ty)
             end do
         end do
