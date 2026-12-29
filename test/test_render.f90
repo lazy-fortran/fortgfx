@@ -41,6 +41,7 @@ program test_render
     call check_cpu_pixels()
     call check_band_seams()
     call check_own_size()
+    call check_transparent_tile()
     call check_changed_tiles()
     call check_small_change()
     call check_moved_clip()
@@ -379,6 +380,27 @@ contains
         call gfx_add_quad(l, [10, 25, 30, 60], texture, linear, reshape([6.0, 19.0, 56.0, 19.0, 56.0, 89.0, 6.0, &
             89.0], [2, 4]), reshape([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], [2, 4]), [tint, tint, tint, 1.0])
     end subroutine own_size
+
+    subroutine check_transparent_tile()
+        !! A tile whose texels are all transparent leaves the pixels below
+        !! unchanged, also where a whole tile would be copied at once.
+        type(gfx_list_t) :: l
+        type(gfx_cpu_t) :: c
+        integer(int8) :: picture(4, 40, 40), below(4, 80, 100)
+        integer :: t
+        picture = 0_int8
+        picture(1:3, :, :) = 9_int8        ! a colour that must not appear
+        t = cpu_texture_create(c, 40, 40)
+        call cpu_texture_update(c, t, 0, 0, picture)
+        call gfx_list_reset(l, 80, 100, [0.2, 0.5, 0.75, 1.0])
+        call cpu_render(c, l)
+        below = c%rgba
+        call gfx_add_quad(l, [0, 0, 80, 100], t, .false., reshape([0.0, 0.0, 40.0, 0.0, 40.0, &
+            40.0, 0.0, 40.0], [2, 4]), reshape([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], [2, 4]), &
+            [1.0, 1.0, 1.0, 1.0])
+        call cpu_render(c, l)
+        call check(all(c%rgba == below), "a wholly transparent tile leaves the pixels below unchanged")
+    end subroutine check_transparent_tile
 
     subroutine check_band_seams()
         !! Frames are drawn in bands of rows. Moving the content down by 13 rows

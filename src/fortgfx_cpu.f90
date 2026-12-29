@@ -9,7 +9,7 @@ module fortgfx_cpu
     !! over all that touches it, in order: numbers of the shapes, corners of the
     !! pictures and versions of the texels behind them. A tile whose sum is that
     !! of the last frame keeps its pixels.
-    use iso_c_binding, only: c_float, c_int32_t
+    use iso_c_binding, only: c_float, c_int32_t, c_f_pointer, c_loc
     use iso_fortran_env, only: int8, int64
     use fortgfx_list
     implicit none
@@ -21,6 +21,7 @@ module fortgfx_cpu
         integer :: width = 0, height = 0
         integer(int8), allocatable :: rgba(:, :, :)
         integer(int64), allocatable :: version(:, :) ! of each tile of texels
+        logical, allocatable :: opaque(:, :)         ! the same tiles
         integer(int64) :: newest = 0
     end type cpu_texture_t
 
@@ -77,31 +78,59 @@ contains
         r%textures(id)%newest = r%changes
         allocate (r%textures(id)%version((r%textures(id)%width - 1) / TILE + 1, &
             (r%textures(id)%height - 1) / TILE + 1), source=r%changes)
+        allocate (r%textures(id)%opaque(size(r%textures(id)%version, 1), &
+            size(r%textures(id)%version, 2)), source=.false.)
     end function cpu_texture_create
 
     subroutine cpu_texture_update(r, id, x, y, rgba)
         !! Straight RGBA at (x, y) (from 0) of a texture. A picture that comes
         !! again with few changes gets a new version only where it differs.
-        type(gfx_cpu_t), intent(inout) :: r
+        type(gfx_cpu_t), intent(inout), target :: r
         integer, intent(in) :: id, x, y
-        integer(int8), intent(in) :: rgba(:, :, :)
-        integer :: tx, x0, x1, row
+        integer(int8), intent(in), contiguous, target :: rgba(:, :, :)
+        integer(c_int32_t), pointer, contiguous :: old(:, :), new(:, :) ! a texel as one number
+        logical :: changed(size(rgba, 2) / TILE + 2)
+        integer :: tx, ty, x0, x1, y0, y1, row
         if (size(rgba, 2) == 0 .or. size(rgba, 3) == 0) return
         r%changes = r%changes + 1
         associate (t => r%textures(id))
-            do tx = x / TILE, (x + size(rgba, 2) - 1) / TILE
-                x0 = max(x, tx * TILE)
-                x1 = min(x + size(rgba, 2), (tx + 1) * TILE) - 1
-                do row = y, y + size(rgba, 3) - 1
-                    if (all(t%rgba(:, x0 + 1:x1 + 1, row + 1) == &
-                        rgba(:, x0 - x + 1:x1 - x + 1, row - y + 1))) cycle
-                    t%rgba(:, x0 + 1:x1 + 1, row + 1) = rgba(:, x0 - x + 1:x1 - x + 1, row - y + 1)
-                    t%version(tx + 1, row / TILE + 1) = r%changes
+            call c_f_pointer(c_loc(t%rgba), old, [t%width, t%height])
+            call c_f_pointer(c_loc(rgba), new, [size(rgba, 2), size(rgba, 3)])
+            do ty = y / TILE, (y + size(rgba, 3) - 1) / TILE
+                y0 = max(y, ty * TILE)
+                y1 = min(y + size(rgba, 3), (ty + 1) * TILE) - 1
+                changed = .false.
+                do row = y0, y1
+                    do tx = x / TILE, (x + size(rgba, 2) - 1) / TILE
+                        x0 = max(x, tx * TILE)
+                        x1 = min(x + size(rgba, 2), (tx + 1) * TILE) - 1
+                        if (is_same(x1 - x0 + 1, old(x0 + 1:x1 + 1, row + 1), &
+                            new(x0 - x + 1:x1 - x + 1, row - y + 1))) cycle
+                        old(x0 + 1:x1 + 1, row + 1) = new(x0 - x + 1:x1 - x + 1, row - y + 1)
+                        changed(tx - x / TILE + 1) = .true.
+                    end do
+                end do
+                do tx = x / TILE, (x + size(rgba, 2) - 1) / TILE
+                    if (.not. changed(tx - x / TILE + 1)) cycle
+                    t%version(tx + 1, ty + 1) = r%changes
                     t%newest = r%changes
+                    t%opaque(tx + 1, ty + 1) = all(t%rgba(4, tx * TILE + 1:min(t%width, (tx + 1) * TILE), &
+                        ty * TILE + 1:min(t%height, (ty + 1) * TILE)) == -1_int8)
                 end do
             end do
         end associate
     end subroutine cpu_texture_update
+
+    pure logical function is_same(n, a, b)
+        integer, intent(in) :: n
+        integer(c_int32_t), intent(in) :: a(n), b(n)
+        integer :: k
+        is_same = .false.
+        do k = 1, n
+            if (a(k) /= b(k)) return
+        end do
+        is_same = .true.
+    end function is_same
 
     subroutine cpu_texture_release(r, id)
         type(gfx_cpu_t), intent(inout) :: r
@@ -109,7 +138,8 @@ contains
         if (id < 1 .or. id > size(r%textures)) return
         r%textures(id)%width = 0
         r%textures(id)%height = 0
-        if (allocated(r%textures(id)%rgba)) deallocate (r%textures(id)%rgba, r%textures(id)%version)
+        if (allocated(r%textures(id)%rgba)) deallocate (r%textures(id)%rgba, &
+            r%textures(id)%version, r%textures(id)%opaque)
     end subroutine cpu_texture_release
 
     subroutine cpu_layer_set(r, id, shapes, count)
@@ -823,7 +853,8 @@ contains
         associate (tex => r%textures(texture)%rgba)
             do y = iy0, iy1
                 ty = y + shift(2) + 1
-                if (all(tex(4, ix0 + shift(1) + 1:ix1 + shift(1) + 1, ty) == -1_int8)) then
+                if (all(r%textures(texture)%opaque((ix0 + shift(1)) / TILE + 1:(ix1 + shift(1)) / TILE + 1, &
+                    (ty - 1) / TILE + 1))) then
                     r%rgba(:, ix0 + 1:ix1 + 1, y + 1) = tex(:, ix0 + shift(1) + 1:ix1 + shift(1) + 1, ty)
                     cycle
                 end if
