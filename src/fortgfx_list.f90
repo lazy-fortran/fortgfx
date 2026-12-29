@@ -23,6 +23,7 @@ module fortgfx_list
         ! viewport (w, h, -, -), world-to-pixel transform (scale, x, y, size scale),
         ! extra (minimum disc diameter in pixels, pixel size scale, -, -)
         real(c_float) :: view(12) = 0
+        logical :: whole = .false. ! view is that of the list
     end type gfx_batch_t
 
     type :: gfx_list_t
@@ -69,23 +70,9 @@ contains
         logical, intent(in), optional :: linear
         real(c_float), intent(in), optional :: view(12)
         type(gfx_batch_t), allocatable :: grown(:)
-        type(gfx_batch_t) :: want
-        want%kind = kind
-        want%clip = clip
-        if (present(texture)) want%texture = texture
-        if (present(linear)) want%linear = linear
-        if (present(view)) then
-            want%view = view
-        else
-            want%view = default_view(list)
-        end if
         b = list%nbatches
         if (b > 0 .and. kind /= GFX_LAYER) then
-            associate (last => list%batches(b))
-                if (last%kind == kind .and. all(last%clip == clip) .and. &
-                    last%texture == want%texture .and. (last%linear .eqv. want%linear) .and. &
-                    all(last%view == want%view)) return
-            end associate
+            if (fits(list%batches(b), kind, clip, texture, linear, view)) return
         end if
         if (list%nbatches == size(list%batches)) then
             allocate (grown(2 * size(list%batches)))
@@ -94,10 +81,35 @@ contains
         end if
         b = list%nbatches + 1
         list%nbatches = b
-        list%batches(b) = want
+        list%batches(b) = gfx_batch_t(kind=kind, clip=clip, whole=.not. present(view))
+        if (present(texture)) list%batches(b)%texture = texture
+        if (present(linear)) list%batches(b)%linear = linear
+        if (present(view)) then
+            list%batches(b)%view = view
+        else
+            list%batches(b)%view = default_view(list)
+        end if
         if (kind == GFX_SHAPES) list%batches(b)%first = list%nshapes
         if (kind == GFX_TEXTURED) list%batches(b)%first = list%nidx
     end function gfx_open_batch
+
+    pure logical function fits(last, kind, clip, texture, linear, view)
+        !! The drawing can go on in this batch.
+        type(gfx_batch_t), intent(in) :: last
+        integer, intent(in) :: kind, clip(4)
+        integer, intent(in), optional :: texture
+        logical, intent(in), optional :: linear
+        real(c_float), intent(in), optional :: view(12)
+        fits = last%kind == kind .and. all(last%clip == clip)
+        if (.not. fits) return
+        if (present(texture)) fits = last%texture == texture
+        if (present(linear)) fits = fits .and. (last%linear .eqv. linear)
+        if (present(view)) then
+            fits = fits .and. all(last%view == view)
+        else
+            fits = fits .and. last%whole
+        end if
+    end function fits
 
     subroutine gfx_add_shape(list, clip, geo, fill, stroke, p, view)
         !! One shape: geo (x, y, w, h) for a rectangle, (x0, y0, x1, y1) for a
