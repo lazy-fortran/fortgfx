@@ -5,26 +5,28 @@ The best picture for the least work: on the processor first, since every compute
 
 ## Destination
 
-A window moved at 1920 x 1080 costs less than 3 ms of one core of a Ryzen 9 5950X with ffc, and a step of `test_speed` never gets slower without a stated reason.
+A window moved at 1920 x 1080 costs less than 3 ms of one core of a Ryzen 9 5950X with ffc, and a step of `example/speed.f90` never gets slower without a stated reason.
 For equal pictures the painter reaches the speed of [Blend2D](https://blend2d.com) and [Vello CPU](https://github.com/linebender/vello), measured, not claimed.
 
 ## State, December 2026
 
 One picture of 1920 x 1080, one core of a Ryzen 9 5950X, milliseconds:
 
-| Work | ffc | gfortran `-O2` | gfortran `-O3`, AVX2 | flang `-O3`, AVX2 |
+| Work | ffc before | ffc | gfortran `-O2` | flang `-O3`, AVX2 |
 |---|---:|---:|---:|---:|
-| opaque area | 1.9 | 0.2 | 0.2 | 0.3 |
-| translucent area | 227 | 30 | 28 | 19 |
-| rounded rectangle over all | 1493 | 64 | 41 | 365 |
-| opaque picture in its own size | 1.8 | 3.0 | 6.0 | 4.0 |
-| translucent picture in its own size | 313 | 38 | 33 | 27 |
-| picture scaled smoothly | 623 | 61 | 39 | 85 |
-| **possible:** translucent area, four channels in one integer | **5.9** | **1.8** | **0.8** | **0.5** |
+| opaque area | 1.9 | 1.0 | 0.2 | 0.2 |
+| translucent area | 227 | 6.6 | 1.8 | 0.6 |
+| rounded rectangle over all | 1493 | 28 | 1.3 | 6.8 |
+| opaque picture in its own size | 1.8 | 1.5 | 0.3 | 0.3 |
+| translucent picture in its own size | 313 | 45 | 11 | 6.4 |
+| picture scaled smoothly | 623 | 53 | 15 | 11 |
+| 1,000 translucent rounded rectangles | | 788 | | 255 |
+
+"before" is the painter with real numbers, until December 2026.
 
 ## Steps
 
-- [ ] **G1 Rows of integers.** All painting ends in five loops over a row: one colour, translucent colour, colour through coverage, pixels over pixels, copy. Four channels stand in one 64-bit integer, rounded
+- [x] **G1 Rows of integers.** All painting ends in five loops over a row: one colour, translucent colour, colour through coverage, pixels over pixels, copy. Four channels stand in one 64-bit integer, rounded
       exactly as division by 255. Rounded rectangles, lines and discs compute coverage only at their edges. Done when each case above is at least five times faster with ffc, none is slower with gfortran, and CPU
       and GPU agree as before.
 - [ ] **G2 Elements in tiles.** Boxes of all elements as arrays of their own, element numbers sorted into rows of tiles, memory of the last picture used again. A tile starts with the last opaque element that covers it
@@ -44,7 +46,7 @@ One picture of 1920 x 1080, one core of a Ryzen 9 5950X, milliseconds:
 
 | Value | Bits | Largest error |
 |---|---|---|
-| colour and coverage | 8 | half a level for each blend |
+| colour and coverage | 8 | half a level for each rounding: one for an area, up to four for a tinted translucent texel |
 | position between two texels | 8 | one level |
 | letter position between pixels | 2 | an eighth of a pixel |
 
@@ -54,4 +56,4 @@ Each method names a publication that is at least 20 years old, or is our own. Co
 
 ## Tests
 
-`test_render` compares with exact pixels and with the GPU. `test_speed` measures the table above and compares each loop with a simple reference that computes one channel at a time.
+`test_render` compares with exact pixels and with the GPU. `test_rows` compares each loop with one channel at a time for every pair of values. `example/speed.f90` measures the table above.

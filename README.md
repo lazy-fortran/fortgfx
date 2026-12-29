@@ -21,7 +21,9 @@ gradient, discs), textured triangles (glyphs, images) and retained shape
 layers, each with a clip rectangle and a view. `fortgfx_gpu` draws it with
 Vulkan 1.3 into an X11 window or an offscreen image; `fortgfx_cpu` draws it
 into memory by the same rules (fragments at pixel centres, the same distance
-functions, premultiplied blending in 8-bit values).
+functions, premultiplied blending in 8-bit values). All painting on the
+processor ends in the loops over rows of `fortgfx_rows`, in whole numbers.
+[PLAN.md](PLAN.md) has the measured times and the next steps.
 
 Status: the GPU and CPU renderers draw the same frames; the terminal target
 and Metal follow. `example/triangle` draws a spinning colour triangle in an X11

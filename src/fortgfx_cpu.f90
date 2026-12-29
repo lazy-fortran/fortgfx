@@ -10,8 +10,9 @@ module fortgfx_cpu
     !! pictures and versions of the texels behind them. A tile whose sum is that
     !! of the last frame keeps its pixels.
     use iso_c_binding, only: c_float, c_int32_t, c_f_pointer, c_loc
-    use iso_fortran_env, only: int8, int64
+    use iso_fortran_env, only: int8, int32, int64
     use fortgfx_list
+    use fortgfx_rows, only: row_fill, row_pairs, row_texels, row_copy, over, colour_pixel, tint_t
     implicit none
     private
     public :: gfx_cpu_t, cpu_render, cpu_texture_create, cpu_texture_update, &
@@ -46,6 +47,8 @@ module fortgfx_cpu
     ! Pixels of a tile in both directions. Each row of tiles is drawn by one
     ! thread, all batches in order.
     integer, parameter :: TILE = 32
+    ! Keeps computed ends of a run clear of rounding, in pixels.
+    real, parameter :: ROUNDING = 1.0 / 64.0
 
 contains
 
@@ -523,7 +526,7 @@ contains
         type(gfx_list_t), intent(in) :: list
         integer, intent(in) :: column0, column1, row0, row1
         integer :: b, k, clip(4), top, bottom, left, right
-        call fill_area(r, unorm(list%clear), column0, column1, row0, row1)
+        call fill_area(r, colour_pixel(real(list%clear)), column0, column1, row0, row1)
         do b = 1, list%nbatches
             associate (bt => list%batches(b))
                 if (bt%count <= 0 .or. bt%clip(3) <= 0 .or. bt%clip(4) <= 0) cycle
@@ -563,38 +566,68 @@ contains
         end do
     end subroutine render_part
 
-    subroutine fill_area(r, q, x0, x1, y0, y1)
-        !! One colour. Only the first row is written pixel by pixel, since a
-        !! copy of a row costs far less.
-        type(gfx_cpu_t), intent(inout) :: r
-        integer(int8), intent(in) :: q(4)
+    subroutine fill_area(r, c, x0, x1, y0, y1)
+        !! One premultiplied colour over an area.
+        type(gfx_cpu_t), intent(inout), target :: r
+        integer(int32), intent(in) :: c
         integer, intent(in) :: x0, x1, y0, y1
-        integer :: x, y
-        if (x0 > x1 .or. y0 > y1) return
-        do x = x0 + 1, x1 + 1
-            r%rgba(:, x, y0 + 1) = q
-        end do
-        do y = y0 + 2, y1 + 1
-            call copy_row(4 * (x1 - x0 + 1), r%rgba(:, x0 + 1:x1 + 1, y0 + 1), &
-                r%rgba(:, x0 + 1:x1 + 1, y))
-        end do
+        integer(int32), pointer, contiguous :: frame(:, :)
+        integer :: y
+        if (x0 > x1 .or. y0 > y1 .or. c == 0) return
+        call c_f_pointer(c_loc(r%rgba), frame, [r%width, r%height])
+        if (iand(ishft(c, -24), 255) == 255) then
+            ! A copy of the first row costs less than writing each pixel.
+            call row_fill(x1 - x0 + 1, frame(x0 + 1:x1 + 1, y0 + 1), c)
+            do y = y0 + 2, y1 + 1
+                call row_copy(x1 - x0 + 1, frame(x0 + 1:x1 + 1, y), frame(x0 + 1:x1 + 1, y0 + 1))
+            end do
+        else
+            do y = y0, y1
+                call paint_run(r, c, x0, x1, y)
+            end do
+        end if
     end subroutine fill_area
 
-    pure subroutine copy_row(n, from, to)
-        integer, intent(in) :: n
-        integer(int8), intent(in) :: from(n)
-        integer(int8), intent(out) :: to(n)
-        to = from
-    end subroutine copy_row
+    subroutine paint_run(r, c, x0, x1, y)
+        !! One premultiplied colour over the pixels x0 to x1 of a row, two at a
+        !! time where they share a number of 64 bits.
+        type(gfx_cpu_t), intent(inout), target :: r
+        integer(int32), intent(in) :: c
+        integer, intent(in) :: x0, x1, y
+        integer(int32), pointer, contiguous :: pixels(:)
+        integer(int64), pointer, contiguous :: pairs(:)
+        integer :: first, last, a, b
+        if (x0 > x1 .or. c == 0) return
+        call c_f_pointer(c_loc(r%rgba), pixels, [r%width * r%height])
+        first = y * r%width + x0
+        last = y * r%width + x1
+        if (iand(ishft(c, -24), 255) == 255) then
+            call row_fill(last - first + 1, pixels(first + 1:last + 1), c)
+            return
+        end if
+        if (mod(first, 2) == 1) then
+            pixels(first + 1) = over(c, pixels(first + 1))
+            first = first + 1
+        end if
+        if (mod(last, 2) == 0 .and. last >= first) then
+            pixels(last + 1) = over(c, pixels(last + 1))
+            last = last - 1
+        end if
+        a = first / 2 + 1
+        b = (last + 1) / 2
+        if (b < a) return
+        call c_f_pointer(c_loc(r%rgba), pairs, [r%width * r%height / 2])
+        call row_pairs(b - a + 1, pairs(a:b), c)
+    end subroutine paint_run
 
     subroutine draw_shape(r, s, clip, view)
-        !! shape.vert's quad and shape.frag's coverage, per pixel.
+        !! shape.vert's quad and shape.frag's coverage. Each row has a middle
+        !! part of one colour, which needs no coverage, and edges beside it.
         type(gfx_cpu_t), intent(inout) :: r
         real(c_float), intent(in) :: s(16), view(12)
         integer, intent(in) :: clip(4)
-        real :: geo(4), fill(4), stroke(4), p(4)
-        integer :: kind, area(4), x, y
-        real :: px(2), out(4)
+        real :: geo(4), fill(4), stroke(4), p(4), centre
+        integer :: kind, area(4), y, x0, x1, m0, m1
         geo = s(1:4)
         fill = s(5:8)
         stroke = s(9:12)
@@ -605,36 +638,108 @@ contains
         if (area(1) > area(2) .or. area(3) > area(4)) return
         select case (kind)
         case (GFX_RECT)
+            if (p(4) <= 0.5 .and. p(1) <= 0.0 .and. p(2) <= 0.0) then
+                call fill_area(r, colour_pixel(premul(fill, 1.0)), area(1), area(2), area(3), area(4))
+                return
+            end if
         case (GFX_LINE)
             geo = [view(5) * s(1:2) + view(6:7), view(5) * s(3:4) + view(6:7)]
             p(2) = p(2) * merge(view(10), 1.0_c_float, p(4) > 0.5)
         case default
             geo = [view(5) * s(1:2) + view(6:7), 0.5 * disc_size(s, view), 0.0]
         end select
-        ! A plain rectangle has uniform colour across its interior, so opaque ones
-        ! write directly and translucent ones premultiply once outside the loop.
-        if (kind == GFX_RECT .and. p(4) <= 0.5 .and. p(1) <= 0.0 .and. p(2) <= 0.0) then
-            if (fill(4) <= 0.0) return
-            if (fill(4) >= 1.0) then
-                call fill_area(r, unorm(premul(fill, 1.0)), area(1), area(2), area(3), area(4))
-                return
-            end if
-            out = premul(fill, 1.0)
-            do y = area(3), area(4)
-                do x = area(1), area(2)
-                    call blend(r, x, y, out)
-                end do
-            end do
-            return
-        end if
         do y = area(3), area(4)
-            do x = area(1), area(2)
-                px = [x + 0.5, y + 0.5]
-                out = shade(kind, px, geo, fill, stroke, p, x, y)
-                call blend(r, x, y, out)
-            end do
+            x0 = area(1)
+            x1 = area(2)
+            m0 = x1 + 1
+            m1 = x1
+            centre = 0.0
+            select case (kind)
+            case (GFX_RECT)
+                if (p(4) <= 0.5) call box_row(geo, p, y, centre, m0, m1)
+            case (GFX_LINE)
+                call line_row(geo, p(2), y, x0, x1)
+                m0 = x1 + 1
+                m1 = x1
+            case default
+                call disc_row(geo, y, centre, x0, x1, m0, m1)
+            end select
+            m0 = max(m0, x0)
+            m1 = min(m1, x1)
+            if (m0 > m1) then
+                call shade_run(x0, x1)
+            else
+                call shade_run(x0, m0 - 1)
+                call paint_run(r, colour_pixel(shade(kind, [centre, y + 0.5], geo, fill, stroke, p, 0, y)), &
+                    m0, m1, y)
+                call shade_run(m1 + 1, x1)
+            end if
         end do
+    contains
+        subroutine shade_run(from, to)
+            integer, intent(in) :: from, to
+            integer :: x
+            do x = from, to
+                call blend(r, x, y, shade(kind, [x + 0.5, y + 0.5], geo, fill, stroke, p, x, y))
+            end do
+        end subroutine shade_run
     end subroutine draw_shape
+
+    pure subroutine box_row(geo, p, y, centre, m0, m1)
+        !! The part of a row in which round_box does not depend on x, or is so
+        !! far inside that the colour is that of the fill.
+        real, intent(in) :: geo(4), p(4)
+        integer, intent(in) :: y
+        real, intent(out) :: centre
+        integer, intent(out) :: m0, m1
+        real :: half(2), radius, dy, deep, reach
+        half = 0.5 * geo(3:4)
+        radius = min(p(1), min(half(1), half(2)))
+        centre = geo(1) + half(1)
+        dy = abs(y + 0.5 - geo(2) - half(2)) - half(2) + radius
+        deep = radius - max(p(2), 0.0) - 0.5
+        reach = min(dy, 0.0)
+        if (dy <= min(deep, 0.0)) reach = min(deep, 0.0)
+        reach = reach + half(1) - radius - ROUNDING
+        m0 = ceiling(centre - reach - 0.5)
+        m1 = floor(centre + reach - 0.5)
+        if (reach < 0.0) m1 = m0 - 1
+    end subroutine box_row
+
+    pure subroutine line_row(geo, width, y, x0, x1)
+        !! Takes away the pixels of a row that are too far from the line.
+        real, intent(in) :: geo(4), width
+        integer, intent(in) :: y
+        integer, intent(inout) :: x0, x1
+        real :: ab(2), middle, reach
+        ab = geo(3:4) - geo(1:2)
+        if (abs(ab(2)) < 1e-3) return
+        middle = geo(1) + (y + 0.5 - geo(2)) * ab(1) / ab(2)
+        reach = (0.5 * width + 1.0) * norm2(ab) / abs(ab(2)) + 1.0
+        if (abs(middle) + reach > 1e8) return
+        x0 = max(x0, floor(middle - reach))
+        x1 = min(x1, ceiling(middle + reach))
+    end subroutine line_row
+
+    pure subroutine disc_row(geo, y, centre, x0, x1, m0, m1)
+        real, intent(in) :: geo(4)
+        integer, intent(in) :: y
+        real, intent(out) :: centre
+        integer, intent(inout) :: x0, x1
+        integer, intent(out) :: m0, m1
+        real :: dy, reach
+        centre = geo(1)
+        dy = y + 0.5 - geo(2)
+        reach = sqrt(max((geo(3) + 1.0)**2 - dy**2, 0.0)) + 1.0
+        x0 = max(x0, floor(centre - reach))
+        x1 = min(x1, ceiling(centre + reach))
+        m0 = x1 + 1
+        m1 = x1
+        if (geo(3) - 0.5 <= abs(dy)) return
+        reach = sqrt((geo(3) - 0.5)**2 - dy**2) - ROUNDING
+        m0 = ceiling(centre - reach - 0.5)
+        m1 = floor(centre + reach - 0.5)
+    end subroutine disc_row
 
     function shade(kind, px, geo, fill, stroke, p, ix, iy) result(o)
         !! shape.frag: premultiplied colour of one fragment.
@@ -696,178 +801,155 @@ contains
     end function clamp01
 
     logical function try_draw_quad(r, list, qidx, texture, linear, clip) result(handled)
-        !! Fast path for axis-aligned textured quads (glyphs and images),
-        !! matching draw_triangle's top-left rule, sampling, and blending while
-        !! rejecting out-of-band quads and transparent texels without work.
-        type(gfx_cpu_t), intent(inout) :: r
+        !! Fast path for axis-aligned textured quads (glyphs and images), with
+        !! draw_triangle's top-left rule. Texels at their own size are read in
+        !! place, others sampled into a row first.
+        type(gfx_cpu_t), intent(inout), target :: r
         type(gfx_list_t), intent(in) :: list
         integer(c_int32_t), intent(in) :: qidx(6)
         integer, intent(in) :: texture, clip(4)
         logical, intent(in) :: linear
-        real, parameter :: INV255 = 1.0 / 255.0
-        integer :: i0, area(4), ix0, ix1, iy0, iy1, x, y, tw, th, ti, tj, ta
-        integer :: ti0, ti1, tj0, tj1, a00, a10, a01, a11
+        integer(int32), pointer, contiguous :: frame(:, :), tex(:, :)
+        type(tint_t) :: tint
+        integer :: area(4), w, h, shift(2)
         real(c_float) :: box(4), uv(4)
-        real :: x0, y0, x1, y1, u0, v0, u1, v1, du, dv, col(4), a, inv_a, src(4), dst(4)
-        real :: u_base, v_base, fx, fy, tx, ty, w00, w10, w01, w11, tcol(4)
-        integer(int8) :: tb(4), b00(4), b10(4), b01(4), b11(4), solid_q(4)
-        logical :: opaque_col
-        integer :: shift(2)
+        real :: col(4), base(2), step(2)
+        logical :: at_own_size
 
         handled = .false.
         if (.not. is_upright(list, qidx, box, uv)) return
-        i0 = qidx(1) + 1
-        x0 = box(1)
-        y0 = box(2)
-        x1 = box(3)
-        y1 = box(4)
-        u0 = uv(1)
-        v0 = uv(2)
-        u1 = uv(3)
-        v1 = uv(4)
         if (.not. allocated(r%textures)) return
         if (texture < 1 .or. texture > size(r%textures)) return
-        tw = r%textures(texture)%width
-        th = r%textures(texture)%height
-        if (tw <= 0 .or. th <= 0) return
-
+        w = r%textures(texture)%width
+        h = r%textures(texture)%height
+        if (w <= 0 .or. h <= 0) return
         handled = .true.
-        area = pixels_between([x0, y0], [x1, y1])
+        area = pixels_between(box(1:2), box(3:4))
         call keep_inside(area, r, clip)
-        ix0 = area(1)
-        ix1 = area(2)
-        iy0 = area(3)
-        iy1 = area(4)
-        if (ix0 > ix1 .or. iy0 > iy1) return
-
-        col = list%verts(5:8, i0)
+        if (area(1) > area(2) .or. area(3) > area(4)) return
+        col = list%verts(5:8, qidx(1) + 1)
         if (col(4) <= 0.0) return
-        opaque_col = col(4) >= 1.0
-        if (opaque_col) solid_q = unorm([col(1:3), 1.0])
-        u_base = u0 * real(tw)
-        v_base = v0 * real(th)
-        du = (u1 - u0) * real(tw) / (x1 - x0)
-        dv = (v1 - v0) * real(th) / (y1 - y0)
+        tint%straight = nint(max(0.0, min(1.0, col)) * 255.0)
+        tint%premultiplied = colour_pixel(premul(max(0.0, min(1.0, col)), 1.0))
+        tint%plain = all(tint%straight(1:3) == 255)
 
-        ! A picture at its own size, one texel for each pixel, needs no sampling.
-        shift = nint([u_base - x0, v_base - y0])
-        if (all(col >= 1.0) .and. all([du, dv] == 1.0) .and. all([u_base - x0, v_base - y0] == real(shift)) .and. &
-            ix0 + shift(1) >= 0 .and. ix1 + shift(1) < tw .and. iy0 + shift(2) >= 0 .and. iy1 + shift(2) < th) then
-            call copy_picture(r, texture, shift, ix0, ix1, iy0, iy1)
-            return
+        call c_f_pointer(c_loc(r%rgba), frame, [r%width, r%height])
+        call c_f_pointer(c_loc(r%textures(texture)%rgba), tex, [w, h])
+        step = (uv(3:4) - uv(1:2)) * real([w, h]) / (box(3:4) - box(1:2))
+        ! Texel at the left and top edge of the frame.
+        base = uv(1:2) * real([w, h]) - box(1:2) * step
+        shift = nint(base)
+        at_own_size = all(step == 1.0) .and. all(base == real(shift)) .and. &
+            area(1) + shift(1) >= 0 .and. area(2) + shift(1) < w .and. &
+            area(3) + shift(2) >= 0 .and. area(4) + shift(2) < h
+        if (at_own_size) then
+            call paint_texels(frame, tex, r%textures(texture)%opaque, tint, shift, area)
+        else
+            call paint_samples(frame, tex, tint, linear, area, box(1:2), uv(1:2) * real([w, h]), step)
         end if
-
-        associate (tex => r%textures(texture)%rgba)
-            if (.not. linear) then
-                do y = iy0, iy1
-                    tj = min(th - 1, max(0, int(floor(v_base + (real(y) + 0.5 - y0) * dv)))) + 1
-                    do x = ix0, ix1
-                        ti = min(tw - 1, max(0, int(floor(u_base + (real(x) + 0.5 - x0) * du)))) + 1
-                        tb = tex(:, ti, tj)
-                        ta = iand(int(tb(4)), 255)
-                        if (ta == 0) cycle
-                        if (tb(1) == -1_int8 .and. tb(2) == -1_int8 .and. tb(3) == -1_int8) then
-                            if (ta == 255 .and. opaque_col) then
-                                r%rgba(:, x + 1, y + 1) = solid_q
-                                cycle
-                            end if
-                            a = col(4) * (real(ta) * INV255)
-                            src(1:3) = col(1:3) * a
-                            src(4) = a
-                        else
-                            a = col(4) * (real(ta) * INV255)
-                            src(1:3) = col(1:3) * (real(iand(int(tb(1:3)), 255)) * INV255) * a
-                            src(4) = a
-                        end if
-                        if (a >= 1.0) then
-                            r%rgba(:, x + 1, y + 1) = unorm(src)
-                        else
-                            inv_a = 1.0 - a
-                            dst = real(iand(int(r%rgba(:, x + 1, y + 1)), 255)) * INV255
-                            r%rgba(:, x + 1, y + 1) = unorm(src + dst * inv_a)
-                        end if
-                    end do
-                end do
-            else
-                do y = iy0, iy1
-                    fy = v_base + (real(y) + 0.5 - y0) * dv - 0.5
-                    tj0 = int(floor(fy))
-                    ty = fy - real(tj0)
-                    tj1 = min(th - 1, max(0, tj0 + 1)) + 1
-                    tj0 = min(th - 1, max(0, tj0)) + 1
-                    do x = ix0, ix1
-                        fx = u_base + (real(x) + 0.5 - x0) * du - 0.5
-                        ti0 = int(floor(fx))
-                        tx = fx - real(ti0)
-                        ti1 = min(tw - 1, max(0, ti0 + 1)) + 1
-                        ti0 = min(tw - 1, max(0, ti0)) + 1
-                        b00 = tex(:, ti0, tj0)
-                        b10 = tex(:, ti1, tj0)
-                        b01 = tex(:, ti0, tj1)
-                        b11 = tex(:, ti1, tj1)
-                        a00 = iand(int(b00(4)), 255)
-                        a10 = iand(int(b10(4)), 255)
-                        a01 = iand(int(b01(4)), 255)
-                        a11 = iand(int(b11(4)), 255)
-                        if (a00 + a10 + a01 + a11 == 0) cycle
-                        w00 = (1.0 - tx) * (1.0 - ty)
-                        w10 = tx * (1.0 - ty)
-                        w01 = (1.0 - tx) * ty
-                        w11 = tx * ty
-                        a = col(4) * (w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11) * INV255
-                        if (b00(1) == -1_int8 .and. b10(1) == -1_int8 .and. &
-                            b01(1) == -1_int8 .and. b11(1) == -1_int8 .and. &
-                            b00(2) == -1_int8 .and. b10(2) == -1_int8 .and. &
-                            b01(2) == -1_int8 .and. b11(2) == -1_int8 .and. &
-                            b00(3) == -1_int8 .and. b10(3) == -1_int8 .and. &
-                            b01(3) == -1_int8 .and. b11(3) == -1_int8) then
-                            src(1:3) = col(1:3) * a
-                            src(4) = a
-                        else
-                            tcol(1:3) = (w00 * real(iand(int(b00(1:3)), 255)) + &
-                                w10 * real(iand(int(b10(1:3)), 255)) + &
-                                w01 * real(iand(int(b01(1:3)), 255)) + &
-                                w11 * real(iand(int(b11(1:3)), 255))) * INV255
-                            src(1:3) = col(1:3) * tcol(1:3) * a
-                            src(4) = a
-                        end if
-                        if (a >= 1.0) then
-                            r%rgba(:, x + 1, y + 1) = unorm(src)
-                        else
-                            inv_a = 1.0 - a
-                            dst = real(iand(int(r%rgba(:, x + 1, y + 1)), 255)) * INV255
-                            r%rgba(:, x + 1, y + 1) = unorm(src + dst * inv_a)
-                        end if
-                    end do
-                end do
-            end if
-        end associate
     end function try_draw_quad
 
-    subroutine copy_picture(r, texture, shift, ix0, ix1, iy0, iy1)
-        !! Texel (x, y) + shift for each pixel, blended where it is translucent.
-        type(gfx_cpu_t), intent(inout) :: r
-        integer, intent(in) :: texture, shift(2), ix0, ix1, iy0, iy1
-        integer :: x, y, tx, ty
-        real :: src(4)
-        associate (tex => r%textures(texture)%rgba)
-            do y = iy0, iy1
-                ty = y + shift(2) + 1
-                if (all(r%textures(texture)%opaque((ix0 + shift(1)) / TILE + 1:(ix1 + shift(1)) / TILE + 1, &
-                    (ty - 1) / TILE + 1))) then
-                    r%rgba(:, ix0 + 1:ix1 + 1, y + 1) = tex(:, ix0 + shift(1) + 1:ix1 + shift(1) + 1, ty)
+    subroutine paint_texels(frame, tex, opaque, tint, shift, area)
+        !! Texel (x, y) + shift for each pixel.
+        integer(int32), intent(inout), contiguous :: frame(:, :)
+        integer(int32), intent(in), contiguous :: tex(:, :)
+        logical, intent(in) :: opaque(:, :) ! tiles of texels
+        type(tint_t), intent(in) :: tint
+        integer, intent(in) :: shift(2), area(4)
+        integer :: y, ty, a, b, n
+        logical :: changes_nothing
+        a = area(1) + shift(1)
+        b = area(2) + shift(1)
+        n = b - a + 1
+        changes_nothing = tint%plain .and. tint%straight(4) == 255
+        do y = area(3), area(4)
+            ty = y + shift(2)
+            if (changes_nothing) then
+                if (all(opaque(a / TILE + 1:b / TILE + 1, ty / TILE + 1))) then
+                    call row_copy(n, frame(area(1) + 1:area(2) + 1, y + 1), tex(a + 1:b + 1, ty + 1))
                     cycle
                 end if
-                do x = ix0, ix1
-                    tx = x + shift(1) + 1
-                    if (tex(4, tx, ty) == 0_int8) cycle
-                    src = real(iand(int(tex(:, tx, ty)), 255)) / 255.0
-                    src(1:3) = src(1:3) * src(4)
-                    call blend(r, x, y, src)
+            end if
+            call row_texels(n, frame(area(1) + 1:area(2) + 1, y + 1), tex(a + 1:b + 1, ty + 1), tint)
+        end do
+    end subroutine paint_texels
+
+    subroutine paint_samples(frame, tex, tint, linear, area, corner, first, step)
+        !! The nearest texel, or four of them weighted in 256 steps, as GPUs do.
+        integer(int32), intent(inout), contiguous :: frame(:, :)
+        integer(int32), intent(in), contiguous :: tex(:, :)
+        type(tint_t), intent(in) :: tint
+        logical, intent(in) :: linear
+        integer, intent(in) :: area(4)
+        real, intent(in) :: corner(2), first(2), step(2)
+        integer(int32) :: line(area(2) - area(1) + 1)
+        integer :: left(area(2) - area(1) + 1), right(area(2) - area(1) + 1), part(area(2) - area(1) + 1)
+        integer :: i, n, y, top, bottom, down, w, h
+        n = size(line)
+        w = size(tex, 1)
+        h = size(tex, 2)
+        do i = 1, n
+            call neighbours(first(1) + (area(1) + i - 0.5 - corner(1)) * step(1), w, linear, left(i), right(i), part(i))
+        end do
+        do y = area(3), area(4)
+            call neighbours(first(2) + (y + 0.5 - corner(2)) * step(2), h, linear, top, bottom, down)
+            if (linear) then
+                call mix_row(n, line, tex(:, top), tex(:, bottom), left, right, part, down)
+            else
+                do i = 1, n
+                    line(i) = tex(left(i), top)
                 end do
-            end do
-        end associate
-    end subroutine copy_picture
+            end if
+            call row_texels(n, frame(area(1) + 1:area(2) + 1, y + 1), line, tint)
+        end do
+    end subroutine paint_samples
+
+    pure subroutine neighbours(at, n, linear, a, b, part)
+        !! Texels (from 1) beside the place `at`, and the weight of the second one.
+        real, intent(in) :: at
+        integer, intent(in) :: n
+        logical, intent(in) :: linear
+        integer, intent(out) :: a, b, part
+        integer :: k
+        if (linear) then
+            k = floor((at - 0.5) * 256.0 + 0.5)
+            part = iand(k, 255)
+            a = shifta(k, 8)
+        else
+            part = 0
+            a = floor(at)
+        end if
+        b = min(n - 1, max(0, a + 1)) + 1
+        a = min(n - 1, max(0, a)) + 1
+    end subroutine neighbours
+
+    pure subroutine mix_row(n, line, upper, lower, left, right, part, down)
+        integer, intent(in) :: n, left(n), right(n), part(n), down
+        integer(int32), intent(out) :: line(n)
+        integer(int32), intent(in) :: upper(:), lower(:)
+        integer(int64), parameter :: LOW = int(z'00FF00FF', int64), HALF = int(z'00800080', int64)
+        integer(int64) :: t(4), w(4), a, b
+        integer :: i
+        do i = 1, n
+            t(1) = upper(left(i))
+            t(2) = upper(right(i))
+            t(3) = lower(left(i))
+            t(4) = lower(right(i))
+            if (t(1) == t(2) .and. t(1) == t(3) .and. t(1) == t(4)) then
+                line(i) = upper(left(i))
+                cycle
+            end if
+            w(4) = (part(i) * down + 128) / 256
+            w(3) = down - w(4)
+            w(2) = part(i) - w(4)
+            w(1) = 256 - part(i) - w(3)
+            a = iand(t(1), LOW) * w(1) + iand(t(2), LOW) * w(2) + iand(t(3), LOW) * w(3) + &
+                iand(t(4), LOW) * w(4) + HALF
+            b = iand(ishft(t(1), -8), LOW) * w(1) + iand(ishft(t(2), -8), LOW) * w(2) + &
+                iand(ishft(t(3), -8), LOW) * w(3) + iand(ishft(t(4), -8), LOW) * w(4) + HALF
+            line(i) = ior(int(iand(ishft(a, -8), LOW), int32), ishft(int(iand(ishft(b, -8), LOW), int32), 8))
+        end do
+    end subroutine mix_row
 
     subroutine draw_triangle(r, list, tri, texture, linear, clip)
         !! textured.frag over one triangle: colour times texel, premultiplied.
@@ -973,21 +1055,14 @@ contains
     end function sample
 
     subroutine blend(r, x, y, src)
-        !! Premultiplied source over the destination: one, one minus source alpha.
+        !! Premultiplied source over the destination.
         type(gfx_cpu_t), intent(inout) :: r
         integer, intent(in) :: x, y
         real, intent(in) :: src(4)
-        real :: dst(4)
-        dst = real(iand(int(r%rgba(:, x + 1, y + 1)), 255)) / 255.0
-        r%rgba(:, x + 1, y + 1) = unorm(src + dst * (1.0 - src(4)))
+        integer(int32) :: s
+        s = colour_pixel(src)
+        if (s == 0) return
+        r%rgba(:, x + 1, y + 1) = transfer(over(s, transfer(r%rgba(:, x + 1, y + 1), s)), r%rgba(:, 1, 1))
     end subroutine blend
-
-    elemental integer(int8) function unorm(v)
-        !! A value 0..1 as an 8-bit unsigned normalised number (round to nearest).
-        real, intent(in) :: v
-        integer :: i
-        i = nint(max(0.0, min(1.0, v)) * 255.0)
-        unorm = int(i - 256 * (i / 128), int8)
-    end function unorm
 
 end module fortgfx_cpu
