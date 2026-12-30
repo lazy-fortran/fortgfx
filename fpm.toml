@@ -23,6 +23,8 @@ cpp.suffixes = ["f90"]
 [features]
 platform.macos.preprocess.cpp.macros = ["__APPLE__"]
 platform.windows.preprocess.cpp.macros = ["_WIN32"]
+# FortOS has neither Vulkan nor threads yet: --features fortos
+fortos.preprocess.cpp.macros = ["FORTGFX_FORTOS"]
 
 [profiles]
 default = ["platform"]

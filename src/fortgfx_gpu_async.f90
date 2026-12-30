@@ -9,6 +9,7 @@ module fortgfx_gpu_async
         type(c_ptr) :: device, connection
         integer(c_int32_t) :: window, width, height
     end type
+#ifndef FORTGFX_FORTOS
     interface
         type(c_ptr) function start(work, data) bind(C, name="fortgfx_start")
             import c_ptr, c_funptr
@@ -25,7 +26,26 @@ module fortgfx_gpu_async
             type(c_ptr), intent(out) :: data
         end function
     end interface
+#endif
 contains
+#ifdef FORTGFX_FORTOS
+    type(c_ptr) function start(work, data)
+        !! There is no thread, so nothing starts.
+        type(c_funptr), value :: work
+        type(c_ptr), value :: data
+        start = c_null_ptr
+    end function
+    integer(c_int) function gpu_start_ready(job)
+        type(c_ptr), value :: job
+        gpu_start_ready = 1
+    end function
+    integer(c_int) function finish(job, data)
+        type(c_ptr), value :: job
+        type(c_ptr), intent(out) :: data
+        data = c_null_ptr
+        finish = -1
+    end function
+#endif
     function gpu_start_window(device, connection, window, width, height) result(job)
         type(gfx_gpu_t), intent(inout), target :: device
         type(c_ptr), intent(in) :: connection
