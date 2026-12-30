@@ -815,6 +815,9 @@ contains
 
     logical function vk_open_loader()
         !! Opens the system's Vulkan loader; false when there is none.
+#ifdef FORTGFX_FORTOS
+        vk_open_loader = .false.
+#else
         type(c_ptr) :: lib
 #ifdef _WIN32
         lib = dlopen("vulkan-1.dll" // c_null_char, 2_c_int)
@@ -833,6 +836,7 @@ contains
         if (.not. vk_open_loader) return
         call c_f_procpointer(dlsym(lib, "vkGetInstanceProcAddr" // c_null_char), &
             vkGetInstanceProcAddr)
+#endif
     end function vk_open_loader
 
     type(c_funptr) function vk_proc(instance, name) result(f)

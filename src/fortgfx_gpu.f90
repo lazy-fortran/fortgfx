@@ -92,6 +92,7 @@ module fortgfx_gpu
 
     character(len=*, kind=c_char), parameter :: MAIN = "main" // c_null_char
 
+#ifndef FORTGFX_FORTOS
     interface
         ! Pixels go to mapped GPU memory in one block copy: element by
         ! element, a large image takes seconds.
@@ -101,9 +102,19 @@ module fortgfx_gpu
             integer(c_size_t), value :: n
         end function c_memcpy
     end interface
+#endif
 
 contains
 
+#ifdef FORTGFX_FORTOS
+    type(c_ptr) function c_memcpy(dst, src, n)
+        !! Never called, since no device opens.
+        type(c_ptr), value :: dst, src
+        integer(c_size_t), value :: n
+        c_memcpy = dst
+    end function c_memcpy
+
+#endif
     ! --- opening ----------------------------------------------------------------------
 
     logical function gpu_open_window(g, connection, window, width, height) result(ok)
