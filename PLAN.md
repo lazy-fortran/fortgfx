@@ -38,7 +38,7 @@ One picture of 1920 x 1080, one core of a Ryzen 9 5950X, milliseconds:
       only the new line.
 - [ ] **G4 Letters.** A run has font, colour, clip and start, a letter has number and position in 8 bytes. Shapes with 1 byte per pixel in a cache with four horizontal positions between pixels. Contrast corrected for dark
       and bright text. Terminals keep whole pixels.
-- [ ] **G5 The list as a format.** Fixed widths, no addresses, pictures and letters by hash, parts with numbers, so that common memory and [network](https://github.com/lazy-fortran/fortos/blob/main/design/REMOTE.md)
+- [ ] **G5 The list as a format.** Fixed widths, no addresses, pictures and letters by hash, parts with numbers, so that common memory and network
       carry the same bytes. A checker with limits, tested with damaged lists. Before D5 of FortOS.
 - [ ] **G6 Vector instructions.** The five loops with SSE2 on every x86-64 processor and AVX2 where `cpuid` reports it, produced by [fortback](https://github.com/lazy-fortran/fortback/blob/main/PLAN.md), not written by hand.
 - [ ] **G7 Several cores.** Threads that wait between pictures, one row of tiles at a time. On FortOS after its threads.
