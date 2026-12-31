@@ -2,7 +2,7 @@ program test_render
     !! One frame with every primitive: the CPU renderer gives the expected
     !! pixels where they are exact; the Vulkan renderer, offscreen, agrees with
     !! the CPU renderer within rounding (where a GPU is present).
-    use iso_c_binding, only: c_float
+    use iso_c_binding, only: c_float, c_f_pointer, c_int32_t, c_loc
     use iso_fortran_env, only: int8
     use fortgfx_list
     use fortgfx_cpu
@@ -88,17 +88,21 @@ contains
         !! 600 frames that differ by some shapes, pictures, clips and texels: a
         !! renderer that paints what changed has the same pixels as a new one,
         !! and outside the areas that it names nothing is other than before.
+        !! From frame 300 on it does not have a copy of the texels any more.
         integer, parameter :: N = 24
         type(gfx_cpu_t) :: kept, new
         type(gfx_list_t) :: l
         real :: things(10, N), x(10)
-        integer(int8) :: t(4, 70, 50), piece(4, 9, 7)
+        integer(int8), target :: t(4, 70, 50)
+        integer(int8) :: piece(4, 9, 7)
+        integer(c_int32_t), pointer, contiguous :: texels(:, :)
         integer(int8), allocatable :: before(:, :, :)
         integer :: frame, k, wrong, outside, seed_size, tk, tn, at(2)
         call random_seed(size=seed_size)
         call random_seed(put=[(4711 + 37 * k, k = 1, seed_size)])
         call random_number(things)
         call random_bytes(t)
+        call c_f_pointer(c_loc(t), texels, [70, 50])
         tk = cpu_texture_create(kept, 70, 50)
         call cpu_texture_update(kept, tk, 0, 0, t)
         call cpu_layer_set(kept, 1, layer, 3)
@@ -113,7 +117,8 @@ contains
                 call random_bytes(piece)
                 at = int(x(1:2) * [62, 44])
                 t(:, at(1) + 1:at(1) + 9, at(2) + 1:at(2) + 7) = piece
-                call cpu_texture_update(kept, tk, at(1), at(2), piece)
+                if (frame < 300) call cpu_texture_update(kept, tk, at(1), at(2), piece)
+                if (frame >= 300) call cpu_texture_share(kept, tk, texels, reshape([at, 9, 7], [4, 1]))
             end if
             if (mod(frame, 100) == 0) call cpu_layer_set(kept, 1, 0.9 * layer, 3 - mod(frame / 100, 2))
             call scene(l, things, N, tk)

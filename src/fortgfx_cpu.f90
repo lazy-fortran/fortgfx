@@ -18,11 +18,12 @@ module fortgfx_cpu
     implicit none
     private
     public :: gfx_cpu_t, cpu_render, cpu_texture_create, cpu_texture_update, &
-        cpu_texture_release, cpu_layer_set, cpu_layer_release
+        cpu_texture_share, cpu_texture_release, cpu_layer_set, cpu_layer_release
 
     type :: cpu_texture_t
         integer :: width = 0, height = 0
-        integer(int8), allocatable :: rgba(:, :, :)
+        integer(c_int32_t), allocatable :: own(:, :) ! texels as one number each, from the first update on
+        integer(c_int32_t), pointer, contiguous :: texels(:, :) => null() ! of somebody else, see cpu_texture_share
         integer(int64), allocatable :: version(:, :) ! of each tile of texels
         logical, allocatable :: opaque(:, :)         ! the same tiles
         integer(int64) :: newest = 0
@@ -108,8 +109,6 @@ contains
         end if
         r%textures(id)%width = max(1, width)
         r%textures(id)%height = max(1, height)
-        allocate (r%textures(id)%rgba(4, r%textures(id)%width, r%textures(id)%height))
-        r%textures(id)%rgba = 0
         r%changes = r%changes + 1
         r%textures(id)%newest = r%changes
         allocate (r%textures(id)%version((r%textures(id)%width - 1) / TILE + 1, &
@@ -124,13 +123,14 @@ contains
         type(gfx_cpu_t), intent(inout), target :: r
         integer, intent(in) :: id, x, y
         integer(int8), intent(in), contiguous, target :: rgba(:, :, :)
-        integer(c_int32_t), pointer, contiguous :: old(:, :), new(:, :) ! a texel as one number
+        integer(c_int32_t), pointer, contiguous :: new(:, :) ! a texel as one number
         logical :: changed(size(rgba, 2) / TILE + 2)
         integer :: tx, ty, x0, x1, y0, y1, row
         if (size(rgba, 2) == 0 .or. size(rgba, 3) == 0) return
         r%changes = r%changes + 1
         associate (t => r%textures(id))
-            call c_f_pointer(c_loc(t%rgba), old, [t%width, t%height])
+            nullify (t%texels)
+            if (.not. allocated(t%own)) allocate (t%own(t%width, t%height), source=0_c_int32_t)
             call c_f_pointer(c_loc(rgba), new, [size(rgba, 2), size(rgba, 3)])
             do ty = y / TILE, (y + size(rgba, 3) - 1) / TILE
                 y0 = max(y, ty * TILE)
@@ -140,22 +140,65 @@ contains
                     do tx = x / TILE, (x + size(rgba, 2) - 1) / TILE
                         x0 = max(x, tx * TILE)
                         x1 = min(x + size(rgba, 2), (tx + 1) * TILE) - 1
-                        if (is_same(x1 - x0 + 1, old(x0 + 1:x1 + 1, row + 1), &
+                        if (is_same(x1 - x0 + 1, t%own(x0 + 1:x1 + 1, row + 1), &
                             new(x0 - x + 1:x1 - x + 1, row - y + 1))) cycle
-                        old(x0 + 1:x1 + 1, row + 1) = new(x0 - x + 1:x1 - x + 1, row - y + 1)
+                        t%own(x0 + 1:x1 + 1, row + 1) = new(x0 - x + 1:x1 - x + 1, row - y + 1)
                         changed(tx - x / TILE + 1) = .true.
                     end do
                 end do
                 do tx = x / TILE, (x + size(rgba, 2) - 1) / TILE
                     if (.not. changed(tx - x / TILE + 1)) cycle
-                    t%version(tx + 1, ty + 1) = r%changes
-                    t%newest = r%changes
-                    t%opaque(tx + 1, ty + 1) = all(t%rgba(4, tx * TILE + 1:min(t%width, (tx + 1) * TILE), &
-                        ty * TILE + 1:min(t%height, (ty + 1) * TILE)) == -1_int8)
+                    call note_tile(t, t%own, tx, ty, r%changes)
                 end do
             end do
         end associate
     end subroutine cpu_texture_update
+
+    subroutine cpu_texture_share(r, id, texels, areas)
+        !! The texture shows these texels, R, G, B, A in memory, without a copy.
+        !! They stay where they are and as they are until the last picture with
+        !! them is painted. Only the areas (x, y from 0, width, height) differ
+        !! from what the texture showed before.
+        type(gfx_cpu_t), intent(inout) :: r
+        integer, intent(in) :: id
+        integer(c_int32_t), intent(in), contiguous, target :: texels(:, :)
+        integer, intent(in) :: areas(:, :)
+        integer :: k, tx, ty
+        r%changes = r%changes + 1
+        associate (t => r%textures(id))
+            if (size(texels, 1) /= t%width .or. size(texels, 2) /= t%height) return
+            if (allocated(t%own)) deallocate (t%own)
+            t%texels => texels
+            do k = 1, size(areas, 2)
+                if (areas(3, k) <= 0 .or. areas(4, k) <= 0) cycle
+                do ty = max(0, areas(2, k)) / TILE, (min(t%height, areas(2, k) + areas(4, k)) - 1) / TILE
+                    do tx = max(0, areas(1, k)) / TILE, (min(t%width, areas(1, k) + areas(3, k)) - 1) / TILE
+                        call note_tile(t, texels, tx, ty, r%changes)
+                    end do
+                end do
+            end do
+        end associate
+    end subroutine cpu_texture_share
+
+    pure subroutine note_tile(t, texels, tx, ty, version)
+        !! This tile of the texture (from 0) is new.
+        type(cpu_texture_t), intent(inout) :: t
+        integer(c_int32_t), intent(in) :: texels(:, :)
+        integer, intent(in) :: tx, ty
+        integer(int64), intent(in) :: version
+        t%version(tx + 1, ty + 1) = version
+        t%newest = version
+        t%opaque(tx + 1, ty + 1) = all(shiftr(texels(tx * TILE + 1:min(t%width, (tx + 1) * TILE), &
+            ty * TILE + 1:min(t%height, (ty + 1) * TILE)), 24) == 255)
+    end subroutine note_tile
+
+    subroutine texels_of(t, texels)
+        !! null: it has none yet, and is transparent.
+        type(cpu_texture_t), intent(in), target :: t
+        integer(c_int32_t), intent(out), pointer, contiguous :: texels(:, :)
+        texels => t%texels
+        if (allocated(t%own)) texels => t%own
+    end subroutine texels_of
 
     pure logical function is_same(n, a, b)
         integer, intent(in) :: n
@@ -174,8 +217,9 @@ contains
         if (id < 1 .or. id > size(r%textures)) return
         r%textures(id)%width = 0
         r%textures(id)%height = 0
-        if (allocated(r%textures(id)%rgba)) deallocate (r%textures(id)%rgba, &
-            r%textures(id)%version, r%textures(id)%opaque)
+        nullify (r%textures(id)%texels)
+        if (allocated(r%textures(id)%own)) deallocate (r%textures(id)%own)
+        if (allocated(r%textures(id)%version)) deallocate (r%textures(id)%version, r%textures(id)%opaque)
     end subroutine cpu_texture_release
 
     subroutine cpu_layer_set(r, id, shapes, count)
@@ -1138,7 +1182,8 @@ contains
         tint%plain = all(tint%straight(1:3) == 255)
 
         call c_f_pointer(c_loc(r%rgba), frame, [r%width, r%height])
-        call c_f_pointer(c_loc(r%textures(texture)%rgba), tex, [w, h])
+        call texels_of(r%textures(texture), tex)
+        if (.not. associated(tex)) return
         step = (uv(3:4) - uv(1:2)) * real([w, h]) / (box(3:4) - box(1:2))
         ! Texel at the left and top edge of the frame.
         base = uv(1:2) * real([w, h]) - box(1:2) * step
@@ -1340,12 +1385,16 @@ contains
         logical, intent(in) :: linear
         real :: c(4), fx, fy, tx, ty
         integer :: w, h, i0, j0, i1, j1
+        integer(c_int32_t), pointer, contiguous :: texels(:, :)
         c = [1.0, 1.0, 1.0, 1.0]
         if (.not. allocated(r%textures)) return
         if (id < 1 .or. id > size(r%textures)) return
         w = r%textures(id)%width
         h = r%textures(id)%height
         if (w == 0) return
+        call texels_of(r%textures(id), texels)
+        c = 0.0
+        if (.not. associated(texels)) return
         if (.not. linear) then
             i0 = min(w - 1, max(0, int(floor(uv(1) * w))))
             j0 = min(h - 1, max(0, int(floor(uv(2) * h))))
@@ -1368,7 +1417,8 @@ contains
         function texel(i, j) result(t)
             integer, intent(in) :: i, j
             real :: t(4)
-            t = real(iand(int(r%textures(id)%rgba(:, i + 1, j + 1)), 255)) / 255.0
+            t = real([ibits(texels(i + 1, j + 1), 0, 8), ibits(texels(i + 1, j + 1), 8, 8), &
+                ibits(texels(i + 1, j + 1), 16, 8), ibits(texels(i + 1, j + 1), 24, 8)]) / 255.0
         end function texel
     end function sample
 
