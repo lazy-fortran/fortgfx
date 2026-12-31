@@ -43,9 +43,9 @@ One picture of 1920 x 1080, one core of a Ryzen 9 5950X, milliseconds:
 - [ ] **G6 Vector instructions.** The five loops with SSE2 on every x86-64 processor and AVX2 where `cpuid` reports it, produced by [fortback](https://github.com/lazy-fortran/fortback/blob/main/PLAN.md), not written by hand.
 - [ ] **G7 Several cores.** Threads that wait between pictures, one row of tiles at a time. On FortOS after its threads.
 - [ ] **G8 Comparison** with Blend2D and Vello CPU on the same lists: window, terminal, page, map with 50,000 points.
-- [ ] **G9 GPU** in the same order of steps. On FortOS first the five loops as compute kernels, since they
-      exist and need no graphics engine. Done when the time for a moved window and the use of the processor are measured against G6, and the pictures agree as before.
-      This measurement decides whether triangles follow.
+- [ ] **G9 GPU on every system through the same Vulkan functions.** On FortOS they come from a library of its own, loaded at run time as elsewhere, so `fortgfx_gpu` stays one file for all.
+      The adapter for FortOS adds only how a finished picture is handed to the desktop. Without a usable GPU the painter for the processor goes on.
+      Done when `test_render` agrees on FortOS as on Linux, and `example/speed.f90` is there at least as fast as on Linux with the same card.
 
 ## Precision
 
