@@ -8,7 +8,7 @@ module fortgfx_card
     !! processor paints the same tiles and all later ones.
     use iso_c_binding, only: c_ptr, c_f_pointer, c_loc, c_int32_t
     use iso_fortran_env, only: int8, int64
-    use fortgfx_list, only: gfx_list_t, GFX_LAYER, GFX_TEXTURED
+    use fortgfx_list, only: gfx_list_t, GFX_LAYER, GFX_TEXTURED, GFX_PIECE
     use fortgfx_cpu, only: gfx_cpu_t, cpu_find_changes, cpu_paint, cpu_work, texels_of, areas_of
     use fortgfx_vulkan, only: vkGetInstanceProcAddr
     use fortgfx_gpu, only: gfx_gpu_t, gpu_open_offscreen, gpu_close, gpu_resize, gpu_render, gpu_finish, &
@@ -140,7 +140,7 @@ contains
         logical, intent(out) :: is_painted
         integer(int8), pointer, contiguous :: kept(:, :, :)
         type(c_ptr) :: place
-        integer :: b
+        integer :: b, k
         is_painted = .false.
         call drop_released(c, r)
         do b = 1, list%nbatches
@@ -148,6 +148,15 @@ contains
                 if (bt%count <= 0) cycle
                 if (bt%kind == GFX_TEXTURED) then
                     if (.not. bring_texture(c, r, bt%texture)) return
+                else if (bt%kind == GFX_PIECE) then
+                    associate (texture => list%pieces(bt%layer)%texture)
+                        do k = 1, bt%count
+                            if (k > 1) then
+                                if (texture(k) == texture(k - 1)) cycle
+                            end if
+                            if (.not. bring_texture(c, r, texture(k))) return
+                        end do
+                    end associate
                 else if (bt%kind == GFX_LAYER) then
                     if (.not. bring_layer(c, r, bt%layer)) return
                 end if
@@ -173,16 +182,32 @@ contains
         type(gfx_card_t), intent(in) :: c
         type(gfx_cpu_t), intent(in) :: r
         type(gfx_list_t), intent(in) :: list
-        integer :: k
+        logical :: counted(0:merge(size(r%textures), 0, allocated(r%textures))) ! each texture once
+        integer :: k, j
         ns = NS_FRAME
         do k = 1, r%nareas
             ns = ns + NS_BACK * real(r%areas(3, k)) * real(r%areas(4, k))
         end do
-        if (.not. allocated(c%textures)) return
+        if (.not. (allocated(c%textures) .and. allocated(r%textures))) return
+        counted = .false.
         do k = 1, list%nbatches
-            if (list%batches(k)%kind == GFX_TEXTURED) &
-                ns = ns + NS_TEXEL * real(news_of(c, r, list%batches(k)%texture))
+            select case (list%batches(k)%kind)
+            case (GFX_TEXTURED)
+                call count_texture(list%batches(k)%texture)
+            case (GFX_PIECE)
+                do j = 1, list%batches(k)%count
+                    call count_texture(list%pieces(list%batches(k)%layer)%texture(j))
+                end do
+            end select
         end do
+    contains
+        subroutine count_texture(id)
+            integer, intent(in) :: id
+            if (id < 1 .or. id > ubound(counted, 1)) return
+            if (counted(id)) return
+            counted(id) = .true.
+            ns = ns + NS_TEXEL * real(news_of(c, r, id))
+        end subroutine count_texture
     end function gpu_work
 
     integer(int64) function news_of(c, r, id) result(pixels)

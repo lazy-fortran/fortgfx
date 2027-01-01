@@ -14,12 +14,14 @@ program test_card
     real, parameter :: MAX_ROUGH = 0.01
     type(gfx_cpu_t) :: kept
     type(gfx_card_t) :: card
-    type(gfx_list_t) :: list
+    type(gfx_list_t) :: list, flat ! the same pictures in pieces and one by one
     integer(int8), allocatable :: texels(:, :, :)
     real :: at(4, ITEMS), tone(4, ITEMS), corner(ITEMS), r(12)
     real(c_float) :: layer(16, 3), view(12)
     integer :: clip(4, ITEMS), n, k, state(64), wrong, id, w, h, worst
     logical :: is_picture(ITEMS)
+    integer :: piece(ITEMS) = 0
+    real :: row_now(11, ITEMS) = -1.0
     character(len=8) :: need
 
     state = 4712
@@ -72,7 +74,8 @@ program test_card
             if (r(3) < 0.3) h = 120 + int(r(5) * 100.0)
         end select
         card%least_gain = merge(0.0, huge(1.0), r(12) > 0.5)
-        call build()
+        call build(list, .true.)
+        call build(flat, .false.)
         call compare()
     end do
     print "(i0, a, i0, a, i0)", PICTURES, " pictures, by the GPU ", card%frames, ", largest difference ", worst
@@ -137,25 +140,65 @@ contains
         if (r(11) > 0.4) clip(:, k) = [int(r(12) * 90.0), int(r(13) * 70.0), int(r(1) * 160.0), int(r(2) * 120.0)]
     end subroutine new_item
 
-    subroutine build()
+    subroutine build(target, folded)
+        type(gfx_list_t), intent(inout) :: target
+        logical, intent(in) :: folded
         integer :: k
         real :: x, y, s
-        call gfx_list_reset(list, w, h, [0.1, 0.2, 0.3, 1.0])
+        call gfx_list_reset(target, w, h, [0.1, 0.2, 0.3, 1.0])
         s = real(size(texels, 2))
         do k = 1, ITEMS
+            if (is_picture(k) .and. mod(k, 2) == 1) then
+                call add_row(target, k, folded, size(texels, 2))
+                cycle
+            end if
             if (is_picture(k)) then
                 x = at(1, k)
                 y = at(2, k)
-                call gfx_add_quad(list, clip(:, k), id, .false., reshape([x, y, x + s, y, x + s, &
+                call gfx_add_quad(target, clip(:, k), id, .false., reshape([x, y, x + s, y, x + s, &
                     y + s, x, y + s], [2, 4]), reshape([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], [2, 4]), &
                     merge([1.0, 1.0, 1.0, 1.0], tone(:, k), corner(k) <= 0.0))
                 cycle
             end if
-            call gfx_add_shape(list, clip(:, k), at(:, k), tone(:, k), [1.0, 1.0, 1.0, 1.0], &
+            call gfx_add_shape(target, clip(:, k), at(:, k), tone(:, k), [1.0, 1.0, 1.0, 1.0], &
                 [corner(k), merge(1.0, 0.0, corner(k) > 6.0), 0.0, 0.0])
-            if (k == ITEMS / 2) call gfx_add_layer(list, [0, 0, w, h], 1, 3, view)
+            if (k == ITEMS / 2) call gfx_add_layer(target, [0, 0, w, h], 1, 3, view)
         end do
     end subroutine build
+
+    subroutine add_row(target, k, folded, side)
+        !! A row of letters and a larger picture at item k: one piece that stays
+        !! as long as they do, or the same pictures one by one.
+        type(gfx_list_t), intent(inout) :: target
+        integer, intent(in) :: k, side
+        logical, intent(in) :: folded
+        real :: now(11), box(4), uv(4), x
+        integer :: j, s
+        now = [at(:, k), tone(:, k), corner(k), real(id), real(side)]
+        if (folded) then
+            if (piece(k) == 0) piece(k) = gfx_piece_new(target)
+            if (all(row_now(:, k) == now)) then
+                call gfx_add_piece(target, clip(:, k), piece(k))
+                return
+            end if
+            row_now(:, k) = now
+            call gfx_piece_clear(target, piece(k))
+        end if
+        x = anint(at(1, k))
+        do j = 1, 7
+            s = merge(50, 11, j == 4)
+            box = [x, anint(at(2, k)), x + s, anint(at(2, k)) + s]
+            uv = [real(3 * j), 30.0, real(3 * j + s), 30.0 + s] / side
+            x = x + s - 2
+            if (folded) then
+                call gfx_piece_picture(target, piece(k), id, box, uv, tone(:, k))
+            else
+                call gfx_add_quad(target, clip(:, k), id, .false., reshape([box(1:2), box(3), box(2), box(3:4), &
+                    box(1), box(4)], [2, 4]), reshape([uv(1:2), uv(3), uv(2), uv(3:4), uv(1), uv(4)], [2, 4]), tone(:, k))
+            end if
+        end do
+        if (folded) call gfx_add_piece(target, clip(:, k), piece(k))
+    end subroutine add_row
 
     subroutine compare()
         type(gfx_cpu_t) :: fresh
@@ -167,7 +210,7 @@ contains
         call cpu_texture_update(fresh, other, 0, 0, texels)
         call cpu_layer_set(fresh, 1, layer, 3)
         call card_render(card, kept, list)
-        call cpu_render(fresh, list)
+        call cpu_render(fresh, flat)
         diff = abs(iand(int(card%rgba), 255) - iand(int(fresh%rgba), 255))
         worst = max(worst, maxval(diff))
         if (maxval(diff) > MAX_DIFF .or. count(any(diff > 2, dim=1)) > MAX_ROUGH * w * h) wrong = wrong + 1
