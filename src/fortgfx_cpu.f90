@@ -47,17 +47,27 @@ module fortgfx_cpu
         real :: cost = 0.0
     end type placed_t
 
+    type :: seen_t
+        !! A piece as the last list showed it, which the next one most often does
+        !! again: the boxes of its pictures, and what they add to each tile.
+        integer(int64) :: version = -1, newest = -1 ! of the piece and of its textures
+        integer :: clip(4) = 0, area(4) = 0 ! area: x0, x1, y0, y1 inside clip and frame
+        integer, allocatable :: box(:, :)   ! x0, x1, y0, y1 of each picture
+        integer(int64), allocatable :: sums(:, :) ! from tile area(1) / TILE, area(3) / TILE on
+        real :: cost = 0.0
+    end type seen_t
+
     type :: items_t
         !! What the list draws, in its order, each kind of number in an array of
-        !! its own. An item is a shape, a layer, an upright picture or a triangle.
+        !! its own. An item is a shape, a layer, an upright picture, a piece or a triangle.
         integer :: count = 0
-        integer, allocatable :: kind(:), batch(:), first(:) ! first: shape, place in idx, or placed layer
+        integer, allocatable :: kind(:), batch(:), first(:) ! first: shape, place in idx, placed layer, or piece
         integer, allocatable :: box(:, :)                   ! x0, x1, y0, y1 inside clip and frame
     end type items_t
 
     type :: bins_t
         !! Items of each row of tiles, in their order: start(row) to start(row + 1) - 1.
-        integer, allocatable :: start(:), item(:), part(:) ! part: shape of a layer
+        integer, allocatable :: start(:), item(:), part(:) ! part: shape of a layer, or picture of a piece
     end type bins_t
 
     type :: gfx_cpu_t
@@ -77,6 +87,7 @@ module fortgfx_cpu
         type(items_t), private :: items
         type(placed_t), allocatable, private :: placed(:)
         integer, private :: nplaced = 0
+        type(seen_t), allocatable, private :: seen(:) ! the pieces
         type(bins_t), private :: bins
     end type gfx_cpu_t
 
@@ -296,7 +307,7 @@ contains
         type(c_ptr), intent(in) :: place
         integer :: ty
         r%place = place
-        call fill_bins(r)
+        call fill_bins(r, list)
         ! Rows of tiles own disjoint pixels, so they are drawn in parallel and
         ! each pixel still receives its fragments in list order.
         !$omp parallel do schedule(dynamic)
@@ -318,6 +329,7 @@ contains
         integer, intent(in) :: width, height
         integer :: columns, rows
         if (allocated(r%sums)) deallocate (r%sums, r%last_sums, r%bottom, r%changed)
+        if (allocated(r%seen)) deallocate (r%seen)
         r%width = width
         r%height = height
         columns = (width - 1) / TILE + 1
@@ -445,6 +457,8 @@ contains
                     call add_item(r%items, GFX_LAYER, b, r%nplaced, area)
                     r%cost = r%cost + r%placed(r%nplaced)%cost
                     call add_to_tiles(r, area, NOTHING, bt%clip, own)
+                case (GFX_PIECE)
+                    call sum_piece(r, list, b)
                 case (GFX_TEXTURED)
                     call sum_pictures(r, list, b)
                 end select
@@ -674,6 +688,122 @@ contains
         end associate
     end subroutine sum_pictures
 
+    subroutine sum_piece(r, list, b)
+        type(gfx_cpu_t), intent(inout) :: r
+        type(gfx_list_t), intent(in) :: list
+        integer, intent(in) :: b
+        type(seen_t), allocatable :: more(:)
+        integer :: id, tx, ty, x0, y0, n
+        integer(int64) :: newest
+        if (.not. allocated(r%textures)) return
+        id = list%batches(b)%layer
+        n = 0
+        if (allocated(r%seen)) n = size(r%seen)
+        if (id > n) then
+            allocate (more(max(id, 2 * n)))
+            if (n > 0) more(1:n) = r%seen
+            call move_alloc(more, r%seen)
+        end if
+        associate (p => list%pieces(id), s => r%seen(id), clip => list%batches(b)%clip)
+            newest = newest_of(r, p)
+            if (s%version /= p%version .or. s%newest /= newest .or. any(s%clip /= clip)) then
+                call look_at_piece(r, p, clip, s)
+                s%version = p%version
+                s%newest = newest
+                s%clip = clip
+            end if
+            if (s%area(1) > s%area(2) .or. s%area(3) > s%area(4)) return
+            call add_item(r%items, GFX_PIECE, b, id, s%area)
+            r%cost = r%cost + s%cost
+            x0 = s%area(1) / TILE
+            y0 = s%area(3) / TILE
+            do ty = 1, size(s%sums, 2)
+                do tx = 1, size(s%sums, 1)
+                    if (s%sums(tx, ty) /= 0) call add(r%sums(x0 + tx, y0 + ty), s%sums(tx, ty))
+                end do
+            end do
+            call add_edges(r, s%area, clip)
+        end associate
+    end subroutine sum_piece
+
+    pure integer(int64) function newest_of(r, p) result(newest)
+        !! The version of the texture that changed last.
+        type(gfx_cpu_t), intent(in) :: r
+        type(gfx_piece_t), intent(in) :: p
+        integer :: k
+        newest = 0
+        do k = 1, p%count
+            if (k > 1) then
+                if (p%texture(k) == p%texture(k - 1)) cycle
+            end if
+            if (p%texture(k) > size(r%textures)) cycle
+            newest = max(newest, r%textures(p%texture(k))%newest)
+        end do
+    end function newest_of
+
+    subroutine look_at_piece(r, p, clip, s)
+        type(gfx_cpu_t), intent(in) :: r
+        type(gfx_piece_t), intent(in) :: p
+        integer, intent(in) :: clip(4)
+        type(seen_t), intent(inout) :: s
+        integer :: k, a, b, tx, ty, area(4), columns(2), rows(2)
+        integer(int64) :: total
+        real :: ns
+        if (allocated(s%box)) then
+            if (size(s%box, 2) < p%count) deallocate (s%box)
+        end if
+        if (.not. allocated(s%box)) allocate (s%box(4, p%count + p%count / 4))
+        s%cost = 0.0
+        s%area = NOTHING
+        do k = 1, p%count
+            s%box(:, k) = pixels_between(p%box(1:2, k), p%box(3:4, k))
+            if (.not. is_drawn(k)) s%box(:, k) = NOTHING
+            if (s%box(1, k) > s%box(2, k) .or. s%box(3, k) > s%box(4, k)) cycle
+            if (s%area(1) > s%area(2)) s%area = s%box(:, k)
+            s%area(1) = min(s%area(1), s%box(1, k))
+            s%area(2) = max(s%area(2), s%box(2, k))
+            s%area(3) = min(s%area(3), s%box(3, k))
+            s%area(4) = max(s%area(4), s%box(4, k))
+        end do
+        call keep_inside(s%area, r, clip)
+        if (s%area(1) > s%area(2) .or. s%area(3) > s%area(4)) return
+        if (allocated(s%sums)) deallocate (s%sums)
+        allocate (s%sums(s%area(2) / TILE - s%area(1) / TILE + 1, s%area(4) / TILE - s%area(3) / TILE + 1), &
+            source=0_int64)
+        do k = 1, p%count
+            area = s%box(:, k)
+            call keep_inside(area, r, clip)
+            if (area(1) > area(2) .or. area(3) > area(4)) cycle
+            associate (t => r%textures(p%texture(k)))
+                ns = NS_MIXED
+                if (all(t%opaque)) ns = NS_COPY
+                s%cost = s%cost + NS_ITEM + ns * pixels_in(area)
+                total = p%texture(k)
+                call add_reals(total, p%box(:, k))
+                call add_reals(total, p%uv(:, k))
+                call add_reals(total, p%colour(:, k))
+                columns = texel_tiles(area(1), area(2), p%box(1, k), p%box(3, k), p%uv(1, k), p%uv(3, k), t%width)
+                rows = texel_tiles(area(3), area(4), p%box(2, k), p%box(4, k), p%uv(2, k), p%uv(4, k), t%height)
+                do b = rows(1), rows(2)
+                    do a = columns(1), columns(2)
+                        call add(total, t%version(a, b))
+                    end do
+                end do
+            end associate
+            do ty = area(3) / TILE - s%area(3) / TILE + 1, area(4) / TILE - s%area(3) / TILE + 1
+                do tx = area(1) / TILE - s%area(1) / TILE + 1, area(2) / TILE - s%area(1) / TILE + 1
+                    call add(s%sums(tx, ty), total)
+                end do
+            end do
+        end do
+    contains
+        pure logical function is_drawn(k)
+            integer, intent(in) :: k
+            is_drawn = p%texture(k) >= 1 .and. p%texture(k) <= size(r%textures)
+            if (is_drawn) is_drawn = r%textures(p%texture(k))%width > 0
+        end function is_drawn
+    end subroutine look_at_piece
+
     subroutine add_small_picture(r, id, area, clip, own, box, uv)
         !! A letter or an icon, in four tiles at most: each counts all its texels.
         type(gfx_cpu_t), intent(inout) :: r
@@ -741,10 +871,11 @@ contains
 
     ! --- rows of tiles ---------------------------------------------------------------
 
-    subroutine fill_bins(r)
+    subroutine fill_bins(r, list)
         !! Sorts the items into the rows of tiles that are painted: once to
         !! count them, once to note them.
         type(gfx_cpu_t), intent(inout) :: r
+        type(gfx_list_t), intent(in) :: list
         integer :: lowest(size(r%changed, 2)), next(size(r%changed, 2)), row, total
         do row = 1, size(lowest)
             lowest(row) = huge(1) ! nothing to paint
@@ -756,7 +887,7 @@ contains
             allocate (r%bins%start(size(lowest) + 1))
         end if
         next = 0
-        call sort_items(r, lowest, next, .false.)
+        call sort_items(r, list, lowest, next, .false.)
         r%bins%start(1) = 1
         do row = 1, size(lowest)
             r%bins%start(row + 1) = r%bins%start(row) + next(row)
@@ -767,29 +898,40 @@ contains
             if (size(r%bins%item) < total) deallocate (r%bins%item, r%bins%part)
         end if
         if (.not. allocated(r%bins%item)) allocate (r%bins%item(2 * total + 64), r%bins%part(2 * total + 64))
-        call sort_items(r, lowest, next, .true.)
+        call sort_items(r, list, lowest, next, .true.)
     end subroutine fill_bins
 
-    subroutine sort_items(r, lowest, next, is_noted)
+    subroutine sort_items(r, list, lowest, next, is_noted)
         type(gfx_cpu_t), intent(inout) :: r
+        type(gfx_list_t), intent(in) :: list
         integer, intent(in) :: lowest(:)
         integer, intent(inout) :: next(:) ! of each row: number of items, or place of the next one
         logical, intent(in) :: is_noted
-        integer :: i, k, id
+        integer :: i, id
         do i = 1, r%items%count
-            if (r%items%kind(i) /= GFX_LAYER) then
-                call sort_item(r%bins, i, 0, r%items%box(3, i), r%items%box(4, i), lowest, next, is_noted)
-                cycle
-            end if
             id = r%items%first(i)
-            associate (box => r%items%box(:, i), boxes => r%placed(id)%box)
-                do k = 1, size(boxes, 2)
+            select case (r%items%kind(i))
+            case (GFX_LAYER)
+                call sort_parts(r%placed(id)%box, size(r%placed(id)%box, 2))
+            case (GFX_PIECE)
+                if (all(lowest(r%items%box(3, i) / TILE + 1:r%items%box(4, i) / TILE + 1) > i)) cycle
+                call sort_parts(r%seen(id)%box, list%batches(r%items%batch(i))%count)
+            case default
+                call sort_item(r%bins, i, 0, r%items%box(3, i), r%items%box(4, i), lowest, next, is_noted)
+            end select
+        end do
+    contains
+        subroutine sort_parts(boxes, n)
+            integer, intent(in) :: boxes(:, :), n
+            integer :: k
+            associate (box => r%items%box(:, i))
+                do k = 1, n
                     if (boxes(1, k) > box(2) .or. boxes(2, k) < box(1)) cycle
                     call sort_item(r%bins, i, k, max(boxes(3, k), box(3)), min(boxes(4, k), box(4)), &
                         lowest, next, is_noted)
                 end do
             end associate
-        end do
+        end subroutine sort_parts
     end subroutine sort_items
 
     subroutine sort_item(bins, i, k, y0, y1, lowest, next, is_noted)
@@ -939,6 +1081,7 @@ contains
         type(gfx_list_t), intent(in) :: list
         integer, intent(in) :: row, bottom, part(4)
         integer :: i, j, k, id, area(4)
+        real(c_float) :: box(4), uv(4)
         if (bottom == 0) call fill_area(r, colour_pixel(real(list%clear)), part(1), part(2), part(3), part(4))
         do j = r%bins%start(row), r%bins%start(row + 1) - 1
             i = r%bins%item(j)
@@ -957,13 +1100,22 @@ contains
                     id = k
                     k = r%bins%part(j)
                     if (k > bt%count) cycle
-                    associate (box => r%placed(id)%box(:, k))
-                        area = [max(area(1), box(1)), min(area(2), box(2)), max(area(3), box(3)), min(area(4), box(4))]
+                    associate (own => r%placed(id)%box(:, k))
+                        area = [max(area(1), own(1)), min(area(2), own(2)), max(area(3), own(3)), min(area(4), own(4))]
                     end associate
                     if (area(1) <= area(2) .and. area(3) <= area(4)) &
                         call draw_shape(r, r%layers(bt%layer)%shapes(:, k), area, bt%view)
+                case (GFX_PIECE)
+                    id = k
+                    k = r%bins%part(j)
+                    associate (own => r%seen(id)%box(:, k), p => list%pieces(id))
+                        area = [max(area(1), own(1)), min(area(2), own(2)), max(area(3), own(3)), min(area(4), own(4))]
+                        if (area(1) <= area(2) .and. area(3) <= area(4)) call draw_picture(r, p%box(:, k), &
+                            p%uv(:, k), p%colour(:, k), p%texture(k), .false., area)
+                    end associate
                 case (UPRIGHT)
-                    call draw_picture(r, list, list%idx(k:k + 5), bt%texture, bt%linear, area)
+                    if (is_upright(list, list%idx(k:k + 5), box, uv)) call draw_picture(r, box, uv, &
+                        list%verts(5:8, list%idx(k) + 1), bt%texture, bt%linear, area)
                 case (GFX_TEXTURED)
                     call draw_triangle(r, list, list%idx(k:k + 2), bt%texture, bt%linear, area)
                 end select
@@ -1248,25 +1400,21 @@ contains
         o = [c(1:3) * c(4), c(4)] * coverage
     end function premul
 
-    subroutine draw_picture(r, list, qidx, texture, linear, area)
+    subroutine draw_picture(r, box, uv, col, texture, linear, area)
         !! An axis-aligned textured quad, as glyphs and images are. Texels at their own size are read in
         !! place, others sampled into a row first.
         type(gfx_cpu_t), intent(inout), target :: r
-        type(gfx_list_t), intent(in) :: list
-        integer(c_int32_t), intent(in) :: qidx(6)
+        real(c_float), intent(in) :: box(4), uv(4), col(4)
         integer, intent(in) :: texture, area(4)
         logical, intent(in) :: linear
         integer(int32), pointer, contiguous :: frame(:, :), tex(:, :)
         type(tint_t) :: tint
         integer :: w, h, shift(2)
-        real(c_float) :: box(4), uv(4)
-        real :: col(4), base(2), step(2)
+        real :: base(2), step(2)
         logical :: at_own_size
 
-        if (.not. is_upright(list, qidx, box, uv)) return
         w = r%textures(texture)%width
         h = r%textures(texture)%height
-        col = list%verts(5:8, qidx(1) + 1)
         if (col(4) <= 0.0) return
         tint%straight = nint(max(0.0, min(1.0, col)) * 255.0)
         tint%premultiplied = colour_pixel(premul(max(0.0, min(1.0, col)), 1.0))

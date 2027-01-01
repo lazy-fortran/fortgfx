@@ -9,10 +9,12 @@ program test_changes
     integer, parameter :: W = 203, H = 151, ITEMS = 12, PICTURES = 600, SIZE_T = 100
     integer(int8) :: texels(4, SIZE_T, SIZE_T)
     type(gfx_cpu_t) :: kept
-    type(gfx_list_t) :: list
+    type(gfx_list_t) :: list, flat ! the same pictures in pieces and one by one
     real :: at(4, ITEMS), tone(4, ITEMS), corner(ITEMS), r(12), swap(4)
     integer :: clip(4, ITEMS), n, k, m, first, state(64), wrong, id
     logical :: is_picture(ITEMS)
+    integer :: piece(ITEMS) = 0
+    real :: row_now(11, ITEMS) = -1.0
 
     state = 4711
     call random_seed(put=state)
@@ -54,7 +56,8 @@ program test_changes
             call cpu_texture_update(kept, id, m - 1, 39, texels(:, m:m + 3, 40:40))
         end select
         first = 1 + int(r(12) * 2.0)
-        call build()
+        call build(list, .true.)
+        call build(flat, .false.)
         call compare()
     end do
     if (wrong > 0) then
@@ -78,23 +81,63 @@ contains
         if (r(11) > 0.4) clip(:, k) = [int(r(12) * 90.0), int(r(13) * 70.0), int(r(1) * 160.0), int(r(2) * 120.0)]
     end subroutine new_item
 
-    subroutine build()
+    subroutine build(target, folded)
+        type(gfx_list_t), intent(inout) :: target
+        logical, intent(in) :: folded
         integer :: k
         real :: x, y
-        call gfx_list_reset(list, W, H, [0.1, 0.2, 0.3, 1.0])
+        call gfx_list_reset(target, W, H, [0.1, 0.2, 0.3, 1.0])
         do k = first, ITEMS
+            if (is_picture(k) .and. mod(k, 2) == 1) then
+                call add_row(target, k, folded, SIZE_T)
+                cycle
+            end if
             if (is_picture(k)) then
                 x = anint(at(1, k))
                 y = anint(at(2, k))
-                call gfx_add_quad(list, clip(:, k), id, .false., reshape([x, y, x + SIZE_T, y, x + SIZE_T, &
+                call gfx_add_quad(target, clip(:, k), id, .false., reshape([x, y, x + SIZE_T, y, x + SIZE_T, &
                     y + SIZE_T, x, y + SIZE_T], [2, 4]), reshape([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], [2, 4]), &
                     merge([1.0, 1.0, 1.0, 1.0], tone(:, k), corner(k) <= 0.0))
                 cycle
             end if
-            call gfx_add_shape(list, clip(:, k), at(:, k), tone(:, k), [1.0, 1.0, 1.0, 1.0], &
+            call gfx_add_shape(target, clip(:, k), at(:, k), tone(:, k), [1.0, 1.0, 1.0, 1.0], &
                 [corner(k), merge(1.0, 0.0, corner(k) > 6.0), 0.0, 0.0])
         end do
     end subroutine build
+
+    subroutine add_row(target, k, folded, side)
+        !! A row of letters and a larger picture at item k: one piece that stays
+        !! as long as they do, or the same pictures one by one.
+        type(gfx_list_t), intent(inout) :: target
+        integer, intent(in) :: k, side
+        logical, intent(in) :: folded
+        real :: now(11), box(4), uv(4), x
+        integer :: j, s
+        now = [at(:, k), tone(:, k), corner(k), real(id), real(side)]
+        if (folded) then
+            if (piece(k) == 0) piece(k) = gfx_piece_new(target)
+            if (all(row_now(:, k) == now)) then
+                call gfx_add_piece(target, clip(:, k), piece(k))
+                return
+            end if
+            row_now(:, k) = now
+            call gfx_piece_clear(target, piece(k))
+        end if
+        x = anint(at(1, k))
+        do j = 1, 7
+            s = merge(50, 11, j == 4)
+            box = [x, anint(at(2, k)), x + s, anint(at(2, k)) + s]
+            uv = [real(3 * j), 30.0, real(3 * j + s), 30.0 + s] / side
+            x = x + s - 2
+            if (folded) then
+                call gfx_piece_picture(target, piece(k), id, box, uv, tone(:, k))
+            else
+                call gfx_add_quad(target, clip(:, k), id, .false., reshape([box(1:2), box(3), box(2), box(3:4), &
+                    box(1), box(4)], [2, 4]), reshape([uv(1:2), uv(3), uv(2), uv(3:4), uv(1), uv(4)], [2, 4]), tone(:, k))
+            end if
+        end do
+        if (folded) call gfx_add_piece(target, clip(:, k), piece(k))
+    end subroutine add_row
 
     subroutine compare()
         type(gfx_cpu_t) :: fresh
@@ -102,7 +145,7 @@ contains
         id = cpu_texture_create(fresh, SIZE_T, SIZE_T)
         call cpu_texture_update(fresh, id, 0, 0, texels)
         call cpu_render(kept, list)
-        call cpu_render(fresh, list)
+        call cpu_render(fresh, flat)
         if (any(kept%rgba /= fresh%rgba)) wrong = wrong + 1
     end subroutine compare
 

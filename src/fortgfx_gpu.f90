@@ -1095,13 +1095,18 @@ contains
         !! The list's shapes, vertices and indices into the frame buffers.
         type(gfx_gpu_t), intent(inout) :: g
         type(gfx_list_t), intent(in), target :: list
-        real(c_float), pointer :: f(:)
+        real(c_float), pointer :: f(:), v(:, :)
         integer(c_int32_t), pointer :: i(:)
+        integer :: b, k, n, pictures
+        pictures = 0 ! of the pieces, which come behind what the list has itself
+        do b = 1, list%nbatches
+            if (list%batches(b)%kind == GFX_PIECE) pictures = pictures + list%batches(b)%count
+        end do
         ok = ensure_buffer(g, g%shapes, int(64, c_int64_t) * max(1, list%nshapes), &
             BUF_STORAGE, .true.)
-        ok = ok .and. ensure_buffer(g, g%verts, int(32, c_int64_t) * max(1, list%nverts), &
+        ok = ok .and. ensure_buffer(g, g%verts, int(32, c_int64_t) * max(1, list%nverts + 4 * pictures), &
             BUF_VERTEX, .false.)
-        ok = ok .and. ensure_buffer(g, g%idx, int(4, c_int64_t) * max(1, list%nidx), BUF_INDEX, &
+        ok = ok .and. ensure_buffer(g, g%idx, int(4, c_int64_t) * max(1, list%nidx + 6 * pictures), BUF_INDEX, &
             .false.)
         if (.not. ok) return
         if (list%nshapes > 0) then
@@ -1116,6 +1121,25 @@ contains
             call c_f_pointer(g%idx%mapped, i, [list%nidx])
             i = list%idx(1:list%nidx)
         end if
+        if (pictures == 0) return
+        call c_f_pointer(g%verts%mapped, v, [8, list%nverts + 4 * pictures])
+        call c_f_pointer(g%idx%mapped, i, [list%nidx + 6 * pictures])
+        n = 0
+        do b = 1, list%nbatches
+            if (list%batches(b)%kind /= GFX_PIECE) cycle
+            associate (p => list%pieces(list%batches(b)%layer))
+                do k = 1, list%batches(b)%count
+                    associate (at => list%nverts + 4 * n)
+                        v(:, at + 1) = [p%box(1:2, k), p%uv(1:2, k), p%colour(:, k)]
+                        v(:, at + 2) = [p%box(3, k), p%box(2, k), p%uv(3, k), p%uv(2, k), p%colour(:, k)]
+                        v(:, at + 3) = [p%box(3:4, k), p%uv(3:4, k), p%colour(:, k)]
+                        v(:, at + 4) = [p%box(1, k), p%box(4, k), p%uv(1, k), p%uv(4, k), p%colour(:, k)]
+                        i(list%nidx + 6 * n + 1:list%nidx + 6 * n + 6) = int(at + [0, 1, 2, 0, 2, 3], c_int32_t)
+                    end associate
+                    n = n + 1
+                end do
+            end associate
+        end do
     end function write_frame
 
     subroutine record_uploads(g)
@@ -1151,7 +1175,7 @@ contains
         type(VkRenderingInfo) :: rinfo
         real(c_float), target :: push(12)
         integer(c_int64_t), target :: vbufs(1), voffs(1)
-        integer :: b, x0, y0, x1, y1
+        integer :: b, k, first, piece_first, next_first, x0, y0, x1, y1
         integer(c_int64_t) :: set
         colour%view = view
         colour%layout = LAYOUT_COLOR
@@ -1164,9 +1188,12 @@ contains
         call vkCmdBeginRendering(g%cmd, rinfo)
         call vkCmdSetViewport(g%cmd, 0_c_int32_t, 1_c_int32_t, VkViewport(width=real(g%width), &
             height=real(g%height)))
+        next_first = list%nidx
         do b = 1, list%nbatches
             associate (bt => list%batches(b))
                 if (bt%count <= 0) cycle
+                piece_first = next_first
+                if (bt%kind == GFX_PIECE) next_first = next_first + 6 * bt%count
                 x0 = max(box(1), bt%clip(1))
                 y0 = max(box(2), bt%clip(2))
                 x1 = min(box(3), bt%clip(1) + bt%clip(3))
@@ -1199,26 +1226,40 @@ contains
                             int(bt%first, c_int32_t))
                     end if
                 case (GFX_TEXTURED)
-                    if (bt%texture < 1 .or. bt%texture > size(g%textures)) cycle
-                    if (.not. g%textures(bt%texture)%ready) cycle
-                    set = merge(g%textures(bt%texture)%set_linear, &
-                        g%textures(bt%texture)%set_nearest, bt%linear)
-                    call vkCmdBindPipeline(g%cmd, 0_c_int, g%tex_pipe)
-                    call vkCmdBindDescriptorSets(g%cmd, 0_c_int, g%tex_layout, 0_c_int32_t, &
-                        1_c_int32_t, set, 0_c_int32_t, c_null_ptr)
-                    call vkCmdPushConstants(g%cmd, g%tex_layout, 1_c_int32_t, 0_c_int32_t, &
-                        48_c_int32_t, c_loc(push))
-                    vbufs(1) = g%verts%buffer
-                    voffs(1) = 0
-                    call vkCmdBindVertexBuffers(g%cmd, 0_c_int32_t, 1_c_int32_t, vbufs(1), &
-                        voffs(1))
-                    call vkCmdBindIndexBuffer(g%cmd, g%idx%buffer, 0_c_int64_t, 1_c_int)
-                    call vkCmdDrawIndexed(g%cmd, int(bt%count, c_int32_t), 1_c_int32_t, &
-                        int(bt%first, c_int32_t), 0_c_int32_t, 0_c_int32_t)
+                    call draw_textured(bt%texture, bt%linear, bt%first, bt%count)
+                case (GFX_PIECE)
+                    associate (texture => list%pieces(bt%layer)%texture)
+                        first = 1
+                        do k = 1, bt%count
+                            if (k < bt%count) then
+                                if (texture(k + 1) == texture(k)) cycle
+                            end if
+                            call draw_textured(texture(k), .false., piece_first + 6 * (first - 1), 6 * (k - first + 1))
+                            first = k + 1
+                        end do
+                    end associate
                 end select
             end associate
         end do
         call vkCmdEndRendering(g%cmd)
+    contains
+        subroutine draw_textured(texture, linear, first, count)
+            integer, intent(in) :: texture, first, count
+            logical, intent(in) :: linear
+            if (texture < 1 .or. texture > size(g%textures)) return
+            if (.not. g%textures(texture)%ready) return
+            set = merge(g%textures(texture)%set_linear, g%textures(texture)%set_nearest, linear)
+            call vkCmdBindPipeline(g%cmd, 0_c_int, g%tex_pipe)
+            call vkCmdBindDescriptorSets(g%cmd, 0_c_int, g%tex_layout, 0_c_int32_t, 1_c_int32_t, set, &
+                0_c_int32_t, c_null_ptr)
+            call vkCmdPushConstants(g%cmd, g%tex_layout, 1_c_int32_t, 0_c_int32_t, 48_c_int32_t, c_loc(push))
+            vbufs(1) = g%verts%buffer
+            voffs(1) = 0
+            call vkCmdBindVertexBuffers(g%cmd, 0_c_int32_t, 1_c_int32_t, vbufs(1), voffs(1))
+            call vkCmdBindIndexBuffer(g%cmd, g%idx%buffer, 0_c_int64_t, 1_c_int)
+            call vkCmdDrawIndexed(g%cmd, int(count, c_int32_t), 1_c_int32_t, int(first, c_int32_t), &
+                0_c_int32_t, 0_c_int32_t)
+        end subroutine draw_textured
     end subroutine record_batches
 
     subroutine barrier(g, image, old, new, src_access, dst_access, src_stage, dst_stage)
