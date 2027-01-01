@@ -1,7 +1,7 @@
 module fortgfx_gpu_async
     !! An owned window-device initialization request. Finish before using the device.
     use iso_c_binding
-    use fortgfx_gpu, only: gfx_gpu_t, gpu_open_window
+    use fortgfx_gpu, only: gfx_gpu_t, gpu_open_window, gpu_open_metal
     implicit none
     private
     public :: gpu_start_window, gpu_start_ready, gpu_start_finish
@@ -48,7 +48,8 @@ contains
 #endif
     function gpu_start_window(device, connection, window, width, height, wake) result(job)
         !! `wake`, a C procedure without arguments, is called from the thread once
-        !! the request is ready.
+        !! the request is ready. `connection` is that of xcb, and on macOS the
+        !! CAMetalLayer, which has no `window`.
         type(gfx_gpu_t), intent(inout), target :: device
         type(c_ptr), intent(in) :: connection
         integer(c_int32_t), intent(in) :: window
@@ -69,10 +70,15 @@ contains
         type(c_ptr), value :: data
         type(request_t), pointer :: request
         type(gfx_gpu_t), pointer :: device
+        logical :: ok
         call c_f_pointer(data, request)
         call c_f_pointer(request%device, device)
-        status = merge(1_c_int, -1_c_int, gpu_open_window(device, request%connection, &
-            request%window, int(request%width), int(request%height)))
+#ifdef __APPLE__
+        ok = gpu_open_metal(device, request%connection, int(request%width), int(request%height))
+#else
+        ok = gpu_open_window(device, request%connection, request%window, int(request%width), int(request%height))
+#endif
+        status = merge(1_c_int, -1_c_int, ok)
     end function
     logical function gpu_start_finish(job) result(ok)
         type(c_ptr), intent(inout) :: job

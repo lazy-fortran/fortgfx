@@ -1,6 +1,6 @@
 /* Own one initialization thread until its result has been joined. */
 #include <stdlib.h>
-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__)
 #include <pthread.h>
 #include <stdatomic.h>
 typedef struct {
