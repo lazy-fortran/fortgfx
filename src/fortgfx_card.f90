@@ -7,7 +7,7 @@ module fortgfx_card
     !! gets what is new of them when it needs them. When it stops to answer, the
     !! processor paints the same tiles and all later ones.
     use iso_c_binding, only: c_ptr, c_f_pointer, c_loc, c_int32_t
-    use iso_fortran_env, only: int8, int64
+    use iso_fortran_env, only: int8, int32, int64
     use fortgfx_list, only: gfx_list_t, GFX_LAYER, GFX_TEXTURED, GFX_PIECE
     use fortgfx_cpu, only: gfx_cpu_t, cpu_find_changes, cpu_paint, cpu_work, texels_of, areas_of
     use fortgfx_vulkan, only: vkGetInstanceProcAddr
@@ -15,7 +15,7 @@ module fortgfx_card
         gpu_texture_make, gpu_texels_update, gpu_texture_release, gpu_layer_set, gpu_layer_release
     implicit none
     private
-    public :: gfx_card_t, card_open, card_open_later, card_render, card_close
+    public :: gfx_card_t, card_open, card_open_later, card_render, card_paint, card_close
 
     integer, parameter :: LARGE_FRAMES = 3 ! before a GPU is opened for them, each within a second of the last
     ! Nanoseconds of a frame on the GPU: of itself, of each pixel that comes
@@ -80,20 +80,60 @@ contains
         type(gfx_card_t), intent(inout) :: c
         type(gfx_cpu_t), intent(inout) :: r
         type(gfx_list_t), intent(in) :: list
-        logical :: is_new, is_painted
+        logical :: is_new
         is_new = .not. associated(c%rgba)
         if (.not. is_new) is_new = size(c%rgba, 2) /= list%width .or. size(c%rgba, 3) /= list%height
         if (is_new) call new_frame(c, list%width, list%height)
         call cpu_find_changes(r, list, is_new)
         if (r%nareas == 0) return
-        is_painted = .false.
-        if (cpu_work(r) > c%least_gain * gpu_work(c, r, list)) then
-            if (.not. (c%active .or. c%is_wanted)) call count_large(c)
-            if (c%is_wanted .and. c%opens_later) call open_later(c)
-            if (c%active) call paint_on_gpu(c, r, list, is_painted)
+        if (is_for_gpu(c, r, list)) then
+            if (is_painted_on_gpu(c, r, list)) return
         end if
-        if (.not. is_painted) call cpu_paint(r, list, c_loc(c%rgba))
+        call cpu_paint(r, list, c_loc(c%rgba))
     end subroutine card_render
+
+    subroutine card_paint(c, r, list, place)
+        !! Paints what cpu_find_changes found into a frame that somebody else
+        !! keeps, and that has all the rest. c%rgba is not used then.
+        type(gfx_card_t), intent(inout) :: c
+        type(gfx_cpu_t), intent(inout) :: r
+        type(gfx_list_t), intent(in) :: list
+        type(c_ptr), intent(in) :: place
+        integer(int32), pointer, contiguous :: from(:, :), to(:, :)
+        integer :: k, y
+        if (r%nareas == 0) return
+        call drop_frame(c)
+        if (is_for_gpu(c, r, list)) then
+            call fit_gpu(c, list%width, list%height)
+            if (c%active) then
+                if (is_painted_on_gpu(c, r, list)) then
+                    call c_f_pointer(c%gpu%readback%mapped, from, [list%width, list%height])
+                    call c_f_pointer(place, to, [list%width, list%height])
+                    do k = 1, r%nareas
+                        associate (a => r%areas(:, k))
+                            do y = a(2) + 1, a(2) + a(4)
+                                to(a(1) + 1:a(1) + a(3), y) = from(a(1) + 1:a(1) + a(3), y)
+                            end do
+                        end associate
+                    end do
+                    return
+                end if
+            end if
+        end if
+        call cpu_paint(r, list, place)
+    end subroutine card_paint
+
+    logical function is_for_gpu(c, r, list) result(answer)
+        !! The GPU is there and is faster for this. It is opened once it is worth its start.
+        type(gfx_card_t), intent(inout) :: c
+        type(gfx_cpu_t), intent(in) :: r
+        type(gfx_list_t), intent(in) :: list
+        answer = cpu_work(r) > c%least_gain * gpu_work(c, r, list)
+        if (.not. answer) return
+        if (.not. (c%active .or. c%is_wanted)) call count_large(c)
+        if (c%is_wanted .and. c%opens_later) call open_later(c, list%width, list%height)
+        answer = c%active
+    end function is_for_gpu
 
     subroutine count_large(c)
         type(gfx_card_t), intent(inout) :: c
@@ -105,11 +145,13 @@ contains
         c%is_wanted = c%large >= LARGE_FRAMES
     end subroutine count_large
 
-    subroutine open_later(c)
+    subroutine open_later(c, width, height)
         type(gfx_card_t), intent(inout) :: c
+        integer, intent(in) :: width, height
         integer(int8), pointer, contiguous :: before(:, :, :)
         before => c%rgba
-        if (.not. card_open(c, size(before, 2), size(before, 3))) return
+        if (.not. card_open(c, width, height)) return
+        if (.not. associated(before)) return
         call c_f_pointer(c%gpu%readback%mapped, c%rgba, shape(before))
         c%rgba = before
         deallocate (before)
@@ -119,14 +161,8 @@ contains
     subroutine new_frame(c, width, height)
         type(gfx_card_t), intent(inout) :: c
         integer, intent(in) :: width, height
-        if (c%is_own) deallocate (c%rgba)
-        nullify (c%rgba)
-        c%is_own = .false.
-        if (c%active) then
-            if (c%gpu%width /= width .or. c%gpu%height /= height) call gpu_resize(c%gpu, width, height)
-            c%active = c%gpu%active
-            if (.not. c%active) call gpu_close(c%gpu)
-        end if
+        call drop_frame(c)
+        call fit_gpu(c, width, height)
         if (c%active) then
             call c_f_pointer(c%gpu%readback%mapped, c%rgba, [4, width, height])
         else
@@ -135,11 +171,26 @@ contains
         end if
     end subroutine new_frame
 
-    subroutine paint_on_gpu(c, r, list, is_painted)
+    subroutine drop_frame(c)
+        type(gfx_card_t), intent(inout) :: c
+        if (c%is_own) deallocate (c%rgba)
+        nullify (c%rgba)
+        c%is_own = .false.
+    end subroutine drop_frame
+
+    subroutine fit_gpu(c, width, height)
+        type(gfx_card_t), intent(inout) :: c
+        integer, intent(in) :: width, height
+        if (.not. c%active) return
+        if (c%gpu%width /= width .or. c%gpu%height /= height) call gpu_resize(c%gpu, width, height)
+        c%active = c%gpu%active
+        if (.not. c%active) call gpu_close(c%gpu)
+    end subroutine fit_gpu
+
+    logical function is_painted_on_gpu(c, r, list) result(is_painted)
         type(gfx_card_t), intent(inout) :: c
         type(gfx_cpu_t), intent(inout) :: r
         type(gfx_list_t), intent(in) :: list
-        logical, intent(out) :: is_painted
         integer(int8), pointer, contiguous :: kept(:, :, :)
         type(c_ptr) :: place
         integer :: b, k
@@ -171,13 +222,17 @@ contains
             return
         end if
         ! It is lost, and its memory with it
+        c%active = .false.
+        if (.not. associated(c%rgba)) then
+            call gpu_close(c%gpu)
+            return
+        end if
         allocate (kept(4, list%width, list%height))
         kept = c%rgba
         c%rgba => kept
         c%is_own = .true.
-        c%active = .false.
         call gpu_close(c%gpu)
-    end subroutine paint_on_gpu
+    end function is_painted_on_gpu
 
     real function gpu_work(c, r, list) result(ns)
         !! About the time that the GPU takes for the same, in nanoseconds.
