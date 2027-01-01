@@ -82,6 +82,11 @@ module fortgfx_vulkan
         type(c_ptr) :: next = c_null_ptr
         integer(c_int32_t) :: dynamic_rendering = 0
     end type
+    type, bind(C) :: VkLatestReadyFeatures ! VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR
+        integer(c_int) :: s_type = 1000361000
+        type(c_ptr) :: next = c_null_ptr
+        integer(c_int32_t) :: latest_ready = 1
+    end type
     type, bind(C) :: VkDeviceCreateInfo
         integer(c_int) :: s_type = ST_DEVICE_CREATE_INFO
         type(c_ptr) :: next = c_null_ptr
@@ -503,6 +508,11 @@ module fortgfx_vulkan
             import
             type(c_ptr), value :: pd, items
             integer(c_int64_t), value :: surface
+            integer(c_int32_t), intent(inout) :: count
+        end function
+        integer(c_int) function fn_device_extensions(pd, layer, count, items) bind(C)
+            import
+            type(c_ptr), value :: pd, layer, items
             integer(c_int32_t), intent(inout) :: count
         end function
         integer(c_int) function fn_create_swapchain(device, info, alloc, swapchain) bind(C)

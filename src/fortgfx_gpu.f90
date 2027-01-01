@@ -15,7 +15,7 @@ module fortgfx_gpu
     private
     public :: gfx_gpu_t, gpu_open_window, gpu_open_metal, gpu_open_offscreen, gpu_close, gpu_resize, &
         gpu_render, gpu_read, gpu_texture_create, gpu_texture_update, gpu_texture_release, &
-        gpu_texture_make, gpu_texels_update, gpu_finish, &
+        gpu_texture_make, gpu_texels_update, gpu_finish, gpu_await_image, &
         gpu_layer_set, gpu_layer_release, gpu_device_name
 
     integer(c_int), parameter :: FMT_RGBA8 = 37, FMT_BGRA8 = 44
@@ -70,6 +70,9 @@ module fortgfx_gpu
         integer :: width = 0, height = 0
         integer(c_int) :: format = FMT_RGBA8
         integer(c_int64_t) :: surface = 0, swapchain = 0
+        logical :: latest_ready = .false. ! the newest finished picture replaces waiting ones
+        logical :: has_image = .false.    ! of the swapchain, for the next frame
+        integer(c_int32_t) :: image = 0
         integer(c_int64_t), allocatable :: images(:), views(:), rendered(:)
         integer(c_int64_t) :: target = 0, target_memory = 0, target_view = 0
         type(gpu_buffer_t) :: readback
@@ -90,6 +93,8 @@ module fortgfx_gpu
         type(gpu_layer_t), allocatable :: layers(:)
         character(len=:), allocatable :: device_name
     end type gfx_gpu_t
+
+    integer(c_int), parameter :: PRESENT_FIFO = 2, PRESENT_LATEST_READY = 1000361000
 
     character(len=*, kind=c_char), parameter :: MAIN = "main" // c_null_char
 
@@ -240,10 +245,12 @@ contains
         type(VkQueueFamilyProperties), allocatable, target :: props(:)
         type(VkDeviceQueueCreateInfo), target :: qinfo
         type(VkDynamicRenderingFeatures), target :: dyn
+        type(VkLatestReadyFeatures), target :: latest
         type(VkDeviceCreateInfo) :: info
         real(c_float), target :: priority
         character(len=26, kind=c_char), target :: e1, e2
-        type(c_ptr), target :: names(2)
+        character(len=40, kind=c_char), target :: e3
+        type(c_ptr), target :: names(3)
         integer(c_int32_t) :: n, nf, supported
         integer :: d, f
         ok = .false.
@@ -285,6 +292,13 @@ contains
             names(1) = c_loc(e1)
             info%extension_count = 1
             info%extensions = c_loc(names)
+            e3 = latest_ready_extension(g) // c_null_char
+            g%latest_ready = e3(1:1) /= c_null_char
+            if (g%latest_ready) then
+                names(2) = c_loc(e3)
+                info%extension_count = 2
+                dyn%next = c_loc(latest)
+            end if
         end if
 #ifdef __APPLE__
         ! MoltenVK is a portability driver, which must be enabled as one.
@@ -296,6 +310,37 @@ contains
         ok = vkCreateDevice(g%physical, info, c_null_ptr, g%device) == VK_SUCCESS
         if (ok) call vkGetDeviceQueue(g%device, g%family, 0_c_int32_t, g%queue)
     end function create_device
+
+    function latest_ready_extension(g) result(name)
+        !! The extension that lets a newer picture replace those still waiting
+        !! for the screen, under the name this driver has for it. Empty: none.
+        type(gfx_gpu_t), intent(in) :: g
+        character(len=:), allocatable :: name
+        character(len=*), parameter :: known(2) = [character(len=38) :: &
+            "VK_KHR_present_mode_fifo_latest_ready", "VK_EXT_present_mode_fifo_latest_ready"]
+        integer, parameter :: RECORD = 260 ! the name in 256 characters, its version
+        character(len=1, kind=c_char), allocatable, target :: items(:)
+        integer(c_int32_t), allocatable, target :: modes(:)
+        integer(c_int32_t) :: n
+        integer :: k, i, c
+        name = ""
+        if (vkGetPhysicalDeviceSurfacePresentModesKHR(g%physical, g%surface, n, c_null_ptr) /= VK_SUCCESS) return
+        allocate (modes(n), source=-1_c_int32_t)
+        if (vkGetPhysicalDeviceSurfacePresentModesKHR(g%physical, g%surface, n, c_loc(modes)) /= VK_SUCCESS) return
+        if (.not. any(modes == PRESENT_LATEST_READY)) return
+        if (vkEnumerateDeviceExtensionProperties(g%physical, c_null_ptr, n, c_null_ptr) /= VK_SUCCESS) return
+        allocate (items(RECORD * max(1, int(n))))
+        if (vkEnumerateDeviceExtensionProperties(g%physical, c_null_ptr, n, c_loc(items)) /= VK_SUCCESS) return
+        do k = 1, size(known)
+            c = len_trim(known(k))
+            do i = 0, int(n) - 1
+                if (items(RECORD * i + c + 1) /= c_null_char) cycle
+                if (any(items(RECORD * i + 1:RECORD * i + c) /= transfer(known(k), items, c))) cycle
+                name = trim(known(k))
+                return
+            end do
+        end do
+    end function latest_ready_extension
 
     function device_name_of(instance, pd) result(name)
         !! VkPhysicalDeviceProperties.deviceName (offset 20, 256 characters).
@@ -526,8 +571,17 @@ contains
             g%height = caps%current%height
         end if
         if (g%width <= 0 .or. g%height <= 0) return
+        if (g%has_image) then
+            ! It goes with the old swapchain, and nothing waits for its semaphore any more.
+            g%has_image = .false.
+            call vkDestroySemaphore(g%device, g%acquired, c_null_ptr)
+            if (vkCreateSemaphore(g%device, sinfo, c_null_ptr, g%acquired) /= VK_SUCCESS) return
+        end if
         info%surface = g%surface
-        info%min_images = caps%min_images + 1
+        ! Pictures queue up where a newer one cannot replace them, and every one
+        ! in the queue is a refresh of delay: as few as the surface allows.
+        info%min_images = max(2, caps%min_images)
+        if (g%latest_ready) info%min_images = caps%min_images + 1
         if (caps%max_images > 0) info%min_images = min(info%min_images, caps%max_images)
         info%format = g%format
         info%color_space = 0
@@ -537,7 +591,7 @@ contains
         info%composite_alpha = 1
         ! premultiplied (as the pipelines blend), where the window shows through
         if (g%see_through .and. iand(caps%composite_alpha, 2) /= 0) info%composite_alpha = 2
-        info%present_mode = 2 ! FIFO
+        info%present_mode = merge(PRESENT_LATEST_READY, PRESENT_FIFO, g%latest_ready)
         info%old_swapchain = g%swapchain
         if (vkCreateSwapchainKHR(g%device, info, c_null_ptr, g%swapchain) /= VK_SUCCESS) return
         if (info%old_swapchain /= 0) call vkDestroySwapchainKHR(g%device, info%old_swapchain, &
@@ -941,12 +995,9 @@ contains
         call wait_idle(g)
         index = 0
         if (g%window) then
-            res = vkAcquireNextImageKHR(g%device, g%swapchain, -1_c_int64_t, g%acquired, &
-                0_c_int64_t, index)
-            if (res == VK_ERROR_OUT_OF_DATE_KHR) then
-                if (create_swapchain(g)) continue
-                return
-            end if
+            call gpu_await_image(g)
+            if (.not. g%has_image) return
+            index = g%image
             image = g%images(index + 1)
             view = g%views(index + 1)
         else
@@ -1003,6 +1054,7 @@ contains
         show%swapchain_count = 1
         show%swapchains = c_loc(chain)
         show%indices = c_loc(index)
+        g%has_image = .false.
         res = vkQueuePresentKHR(g%queue, show)
         if (res == VK_ERROR_OUT_OF_DATE_KHR .or. res == VK_SUBOPTIMAL_KHR) then
             if (create_swapchain(g)) continue
@@ -1015,6 +1067,20 @@ contains
                 image_offset=VkOffset3D(a(1), a(2), 0), image_extent=VkExtent3D(a(3), a(4), 1)))
         end subroutine keep
     end function gpu_render
+
+    subroutine gpu_await_image(g)
+        !! Waits until the window can take another picture. A program whose
+        !! pictures follow each other calls it before it looks at its input, so
+        !! the picture shows the newest input, not that from before the wait.
+        type(gfx_gpu_t), intent(inout) :: g
+        integer(c_int) :: res
+        if (.not. (g%active .and. g%window) .or. g%has_image) return
+        call wait_idle(g)
+        res = vkAcquireNextImageKHR(g%device, g%swapchain, -1_c_int64_t, g%acquired, 0_c_int64_t, g%image)
+        g%has_image = res == VK_SUCCESS .or. res == VK_SUBOPTIMAL_KHR
+        if (res /= VK_ERROR_OUT_OF_DATE_KHR) return
+        if (create_swapchain(g)) continue
+    end subroutine gpu_await_image
 
     logical function gpu_finish(g, place) result(ok)
         !! Waits for the last offscreen frame and tells where its pixels are.
