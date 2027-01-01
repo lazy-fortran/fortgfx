@@ -68,6 +68,7 @@ program test_vulkan_layout
     type(VkImageSubresourceLayers) :: v58
     type(VkExtent3D) :: v59
     type(VkOffset3D) :: v60
+    type(VkLatestReadyFeatures) :: v61
     integer :: failures = 0
 
     call expect("VkExtent2D", c_sizeof(v0), 8)
@@ -131,6 +132,7 @@ program test_vulkan_layout
     call expect("VkImageSubresourceLayers", c_sizeof(v58), 16)
     call expect("VkExtent3D", c_sizeof(v59), 12)
     call expect("VkOffset3D", c_sizeof(v60), 12)
+    call expect("VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR", c_sizeof(v61), 24)
     if (failures > 0) error stop 1
     write (*, '(a)') "Vulkan struct sizes match vulkan_core.h"
 
