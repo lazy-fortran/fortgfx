@@ -19,8 +19,10 @@ module fortgfx_card
 
     integer, parameter :: LARGE_FRAMES = 3 ! before a GPU is opened for them, each within a second of the last
     ! Nanoseconds of a frame on the GPU: of itself, of each pixel that comes
-    ! back and of each new texel. Measured with a GeForce RTX 5060 Ti.
-    real, parameter :: NS_FRAME = 60000.0, NS_BACK = 0.2, NS_TEXEL = 0.3
+    ! back and of each new texel. Measured with a GeForce RTX 5060 Ti that saves
+    ! power, as it does when a frame comes now and then. Under full load it takes a
+    ! tenth, but it needs 300 ms of that before it is as fast.
+    real, parameter :: NS_FRAME = 600000.0, NS_BACK = 3.0, NS_TEXEL = 0.3
 
     type :: gfx_card_t
         logical :: active = .false. ! there is a GPU that helps

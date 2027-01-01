@@ -60,6 +60,7 @@ program test_changes
         call build(flat, .false.)
         call compare()
     end do
+    call check_work()
     if (wrong > 0) then
         print "(i0, a)", wrong, " pictures differ from those painted anew"
         error stop 1
@@ -138,6 +139,42 @@ contains
         end do
         if (folded) call gfx_add_piece(target, clip(:, k), piece(k))
     end subroutine add_row
+
+    subroutine check_work()
+        !! What nobody sees or what stays as it is takes no time, so it must not count as work.
+        integer, parameter :: SIDE = 512
+        type(gfx_cpu_t) :: r
+        type(gfx_list_t) :: l
+        integer(int8) :: window(4, SIDE, SIDE)
+        real :: open_work, covered_work, right_work
+        integer :: t, n
+        window = -1_int8
+        t = cpu_texture_create(r, SIDE, SIDE)
+        call cpu_texture_update(r, t, 0, 0, window)
+        do n = 1, 4
+            call gfx_list_reset(l, SIDE, SIDE, [0.0, 0.0, 0.0, 1.0])
+            do k = 1, 20 ! large discs, from frame 3 on only in the left half
+                call gfx_add_shape(l, [0, 0, merge(SIDE, SIDE / 2, n < 3), SIDE], [0.5 * SIDE, 0.5 * SIDE, 0.5 * SIDE, 0.0], &
+                    [0.5, 0.05 * k, 0.5, 0.5], [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 2.0, 0.0])
+            end do
+            if (n == 2) call gfx_add_quad(l, [0, 0, SIDE, SIDE], t, .false., reshape([0, 0, SIDE, 0, SIDE, SIDE, 0, SIDE] * 1.0, &
+                [2, 4]), reshape([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], [2, 4]), [1.0, 1.0, 1.0, 1.0])
+            if (n > 2) call gfx_add_shape(l, [0, 0, SIDE, SIDE], [SIDE - 20.0, 10.0, 10.0, 10.0], [0.2 * n, 0.0, 0.0, 1.0], &
+                [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0])
+            call cpu_render(r, l)
+            if (n == 1) open_work = cpu_work(r)
+            if (n == 2) covered_work = cpu_work(r)
+            if (n == 4) right_work = cpu_work(r)
+        end do
+        if (covered_work > 0.05 * open_work) call fail("what is covered counts as work")
+        if (right_work > 0.05 * open_work) call fail("what stays counts as work")
+    end subroutine check_work
+
+    subroutine fail(what)
+        character(len=*), intent(in) :: what
+        print "(a)", "FAIL: " // what
+        error stop 1
+    end subroutine fail
 
     subroutine compare()
         type(gfx_cpu_t) :: fresh

@@ -2,7 +2,7 @@ program test_render
     !! One frame with every primitive: the CPU renderer gives the expected
     !! pixels where they are exact; the Vulkan renderer, offscreen, agrees with
     !! the CPU renderer within rounding (where a GPU is present).
-    use iso_c_binding, only: c_float, c_f_pointer, c_int32_t, c_loc
+    use iso_c_binding, only: c_float, c_f_pointer, c_int32_t, c_int64_t, c_loc
     use iso_fortran_env, only: int8
     use fortgfx_list
     use fortgfx_cpu
@@ -66,6 +66,7 @@ program test_render
             "GPU frame equals the CPU frame within rounding")
         call gpu_close(gpu)
         call check_uploads_between_frames()
+        call check_growing_list()
     else
         write (*, '(a)') "no Vulkan device: the GPU comparison did not run"
         call check(len_trim(need) == 0, "a GPU is required (FORTGFX_REQUIRE_GPU)")
@@ -343,6 +344,34 @@ contains
         call check(all(px(:, :, :N / 8 * TS) == c%rgba(:, :, :N / 8 * TS)), "uploads between frames arrive intact")
         call gpu_close(g)
     end subroutine check_uploads_between_frames
+
+    subroutine check_growing_list()
+        !! One more quad in each frame, as when somebody types: its buffers double instead of being made anew.
+        type(gfx_gpu_t) :: g
+        type(gfx_list_t) :: l
+        integer, parameter :: FRAMES = 40, QUADS = 600
+        integer :: k, n, made
+        integer(c_int64_t) :: before
+        real :: x
+        if (.not. gpu_open_offscreen(g, W, H)) return
+        made = 0
+        before = 0
+        do k = 1, FRAMES
+            call gfx_list_reset(l, W, H, [0.0, 0.0, 0.0, 1.0])
+            do n = 1, QUADS + k
+                x = mod(n, W - 4)
+                call gfx_add_shape(l, [0, 0, W, H], [x, 10.0, 3.0, 3.0], [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0], &
+                    [0.0, 0.0, 0.0, 0.0])
+                call gfx_add_quad(l, [0, 0, W, H], 0, .false., reshape([x, 20.0, x + 3, 20.0, x + 3, 23.0, x, 23.0], &
+                    [2, 4]), reshape([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], [2, 4]), [1.0, 1.0, 1.0, 1.0])
+            end do
+            if (.not. gpu_render(g, l)) exit
+            if (g%verts%size /= before) made = made + 1
+            before = g%verts%size
+        end do
+        call check(k > FRAMES .and. made <= 2, "the buffers of a growing list double")
+        call gpu_close(g)
+    end subroutine check_growing_list
 
     subroutine checker_texture(t)
         integer(int8), intent(out) :: t(4, 4, 4)

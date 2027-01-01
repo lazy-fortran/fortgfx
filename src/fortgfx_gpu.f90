@@ -729,10 +729,12 @@ contains
         type(VkDescriptorBufferInfo), target :: binfo
         type(VkWriteDescriptorSet) :: write
         integer(c_int64_t), target :: layout
+        integer(c_int64_t) :: before
         ok = .true.
         if (b%buffer /= 0 .and. b%size >= size) return
+        before = b%size
         call free_buffer(g, b)
-        ok = make_buffer(g, b, max(size, 2 * b%size, 65536_c_int64_t), usage)
+        ok = make_buffer(g, b, max(size, 2 * before, 65536_c_int64_t), usage)
         if (.not. ok .or. .not. storage) return
         layout = g%set_storage
         ainfo%pool = g%pool
@@ -1095,8 +1097,8 @@ contains
         !! The list's shapes, vertices and indices into the frame buffers.
         type(gfx_gpu_t), intent(inout) :: g
         type(gfx_list_t), intent(in), target :: list
-        real(c_float), pointer :: f(:), v(:, :)
-        integer(c_int32_t), pointer :: i(:)
+        real(c_float), pointer, contiguous :: v(:, :)
+        integer(c_int32_t), pointer, contiguous :: i(:)
         integer :: b, k, n, pictures
         pictures = 0 ! of the pieces, which come behind what the list has itself
         do b = 1, list%nbatches
@@ -1110,12 +1112,12 @@ contains
             .false.)
         if (.not. ok) return
         if (list%nshapes > 0) then
-            call c_f_pointer(g%shapes%mapped, f, [16 * list%nshapes])
-            f = reshape(list%shapes(:, 1:list%nshapes), [16 * list%nshapes])
+            call c_f_pointer(g%shapes%mapped, v, [16, list%nshapes])
+            v = list%shapes(:, 1:list%nshapes)
         end if
         if (list%nverts > 0) then
-            call c_f_pointer(g%verts%mapped, f, [8 * list%nverts])
-            f = reshape(list%verts(:, 1:list%nverts), [8 * list%nverts])
+            call c_f_pointer(g%verts%mapped, v, [8, list%nverts])
+            v = list%verts(:, 1:list%nverts)
         end if
         if (list%nidx > 0) then
             call c_f_pointer(g%idx%mapped, i, [list%nidx])

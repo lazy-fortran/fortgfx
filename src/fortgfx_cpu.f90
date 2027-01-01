@@ -54,7 +54,7 @@ module fortgfx_cpu
         integer :: clip(4) = 0, area(4) = 0 ! area: x0, x1, y0, y1 inside clip and frame
         integer, allocatable :: box(:, :)   ! x0, x1, y0, y1 of each picture
         integer(int64), allocatable :: sums(:, :) ! from tile area(1) / TILE, area(3) / TILE on
-        real :: cost = 0.0
+        real, allocatable :: cost(:, :) ! see gfx_cpu_t
     end type seen_t
 
     type :: items_t
@@ -83,7 +83,7 @@ module fortgfx_cpu
         type(c_ptr), private :: place = c_null_ptr ! of the frame that is painted
         integer, allocatable, private :: bottom(:, :) ! the item that covers the whole tile, 0: none
         logical, allocatable, private :: changed(:, :)
-        real, private :: cost = 0.0 ! of all items, see cpu_work
+        real, allocatable, private :: cost(:, :) ! nanoseconds of what is seen in each tile, see cpu_work
         type(items_t), private :: items
         type(placed_t), allocatable, private :: placed(:)
         integer, private :: nplaced = 0
@@ -321,14 +321,14 @@ contains
         !! About the time that cpu_paint takes on one core of a desktop
         !! computer, in nanoseconds.
         type(gfx_cpu_t), intent(in) :: r
-        ns = r%cost * real(count(r%changed)) / real(size(r%changed))
+        ns = sum(r%cost, mask=r%changed)
     end function cpu_work
 
     subroutine set_size(r, width, height)
         type(gfx_cpu_t), intent(inout) :: r
         integer, intent(in) :: width, height
         integer :: columns, rows
-        if (allocated(r%sums)) deallocate (r%sums, r%last_sums, r%bottom, r%changed)
+        if (allocated(r%sums)) deallocate (r%sums, r%last_sums, r%bottom, r%changed, r%cost)
         if (allocated(r%seen)) deallocate (r%seen)
         r%width = width
         r%height = height
@@ -336,6 +336,7 @@ contains
         rows = (height - 1) / TILE + 1
         allocate (r%sums(columns, rows), r%last_sums(columns, rows), source=0_int64)
         allocate (r%bottom(columns, rows), source=0)
+        allocate (r%cost(columns, rows), source=0.0)
         allocate (r%changed(columns, rows), source=.true.)
     end subroutine set_size
 
@@ -419,7 +420,7 @@ contains
         integer :: b, k, area(4)
         integer(int64) :: start, own
         r%items%count = 0
-        r%cost = real(r%width) * real(r%height) * NS_COPY
+        r%cost = NS_COPY * TILE**2
         r%nplaced = 0
         r%bottom = 0
         start = 0
@@ -439,8 +440,8 @@ contains
                         own = start
                         call add_reals(own, list%shapes(:, k))
                         call add_item(r%items, GFX_SHAPES, b, k, area)
-                        r%cost = r%cost + shape_cost(list%shapes(:, k), area)
-                        call add_to_tiles(r, area, opaque_part(list%shapes(:, k), area), bt%clip, own)
+                        call add_to_tiles(r, area, opaque_part(list%shapes(:, k), area), bt%clip, own, &
+                            shape_cost(list%shapes(:, k), area))
                     end do
                 case (GFX_LAYER)
                     if (.not. allocated(r%layers)) cycle
@@ -455,8 +456,7 @@ contains
                     if (area(1) > area(2) .or. area(3) > area(4)) cycle
                     call place_layer(r, bt%layer, bt%view)
                     call add_item(r%items, GFX_LAYER, b, r%nplaced, area)
-                    r%cost = r%cost + r%placed(r%nplaced)%cost
-                    call add_to_tiles(r, area, NOTHING, bt%clip, own)
+                    call add_to_tiles(r, area, NOTHING, bt%clip, own, r%placed(r%nplaced)%cost)
                 case (GFX_PIECE)
                     call sum_piece(r, list, b)
                 case (GFX_TEXTURED)
@@ -569,12 +569,13 @@ contains
         if (p1 == n - 1) tiles(2) = p1 / TILE
     end function whole_tiles
 
-    subroutine add_to_tiles(r, area, opaque, clip, own)
+    subroutine add_to_tiles(r, area, opaque, clip, own, ns)
         !! Adds the newest item. What an opaque item covers wholly no longer
         !! counts there.
         type(gfx_cpu_t), intent(inout) :: r
         integer, intent(in) :: area(4), opaque(4), clip(4)
         integer(int64), intent(in) :: own
+        real, intent(in) :: ns ! all of it takes
         integer :: tx, ty, x0, x1, y0, y1, columns(2), rows(2)
         x0 = area(1) / TILE
         x1 = area(2) / TILE
@@ -592,6 +593,7 @@ contains
         do ty = y0, y1
             do tx = x0, x1
                 call add(r%sums(tx + 1, ty + 1), own)
+                r%cost(tx + 1, ty + 1) = r%cost(tx + 1, ty + 1) + ns / real((x1 - x0 + 1) * (y1 - y0 + 1))
             end do
         end do
         call add_edges(r, area, clip)
@@ -621,6 +623,7 @@ contains
         type(gfx_cpu_t), intent(inout) :: r
         integer, intent(in) :: tx, ty
         r%sums(tx + 1, ty + 1) = COVERED
+        r%cost(tx + 1, ty + 1) = 0.0
         r%bottom(tx + 1, ty + 1) = r%items%count
     end subroutine cover_tile
 
@@ -640,12 +643,10 @@ contains
         integer(int64) :: start, own
         integer :: k, c, area(4)
         real(c_float) :: box(4), uv(4)
-        real :: ns
         associate (bt => list%batches(b))
             if (.not. allocated(r%textures)) return
             if (bt%texture < 1 .or. bt%texture > size(r%textures)) return
             if (r%textures(bt%texture)%width <= 0) return
-            ns = merge(NS_COPY, NS_MIXED, all(r%textures(bt%texture)%opaque))
             start = bt%kind + merge(8, 0, bt%linear)
             call add(start, int(bt%texture, int64))
             k = bt%first + 1
@@ -660,7 +661,6 @@ contains
                             call add_reals(own, uv)
                             call add_reals(own, list%verts(5:8, list%idx(k) + 1))
                             call add_item(r%items, UPRIGHT, b, k, area)
-                            r%cost = r%cost + NS_ITEM + ns * pixels_in(area)
                             if (area(2) - area(1) < TILE .and. area(4) - area(3) < TILE) then
                                 call add_small_picture(r, bt%texture, area, bt%clip, own, box, uv)
                             else
@@ -680,8 +680,7 @@ contains
                     end do
                     call add(own, r%textures(bt%texture)%newest)
                     call add_item(r%items, GFX_TEXTURED, b, k, area)
-                    r%cost = r%cost + NS_ITEM + NS_MIXED * pixels_in(area)
-                    call add_to_tiles(r, area, NOTHING, bt%clip, own)
+                    call add_to_tiles(r, area, NOTHING, bt%clip, own, NS_ITEM + NS_MIXED * pixels_in(area))
                 end if
                 k = k + 3
             end do
@@ -714,12 +713,12 @@ contains
             end if
             if (s%area(1) > s%area(2) .or. s%area(3) > s%area(4)) return
             call add_item(r%items, GFX_PIECE, b, id, s%area)
-            r%cost = r%cost + s%cost
             x0 = s%area(1) / TILE
             y0 = s%area(3) / TILE
             do ty = 1, size(s%sums, 2)
                 do tx = 1, size(s%sums, 1)
                     if (s%sums(tx, ty) /= 0) call add(r%sums(x0 + tx, y0 + ty), s%sums(tx, ty))
+                    r%cost(x0 + tx, y0 + ty) = r%cost(x0 + tx, y0 + ty) + s%cost(tx, ty)
                 end do
             end do
             call add_edges(r, s%area, clip)
@@ -753,7 +752,6 @@ contains
             if (size(s%box, 2) < p%count) deallocate (s%box)
         end if
         if (.not. allocated(s%box)) allocate (s%box(4, p%count + p%count / 4))
-        s%cost = 0.0
         s%area = NOTHING
         do k = 1, p%count
             s%box(:, k) = pixels_between(p%box(1:2, k), p%box(3:4, k))
@@ -767,17 +765,16 @@ contains
         end do
         call keep_inside(s%area, r, clip)
         if (s%area(1) > s%area(2) .or. s%area(3) > s%area(4)) return
-        if (allocated(s%sums)) deallocate (s%sums)
+        if (allocated(s%sums)) deallocate (s%sums, s%cost)
         allocate (s%sums(s%area(2) / TILE - s%area(1) / TILE + 1, s%area(4) / TILE - s%area(3) / TILE + 1), &
             source=0_int64)
+        allocate (s%cost(size(s%sums, 1), size(s%sums, 2)), source=0.0)
         do k = 1, p%count
             area = s%box(:, k)
             call keep_inside(area, r, clip)
             if (area(1) > area(2) .or. area(3) > area(4)) cycle
             associate (t => r%textures(p%texture(k)))
-                ns = NS_MIXED
-                if (all(t%opaque)) ns = NS_COPY
-                s%cost = s%cost + NS_ITEM + ns * pixels_in(area)
+                ns = NS_ITEM + NS_MIXED * pixels_in(area)
                 total = p%texture(k)
                 call add_reals(total, p%box(:, k))
                 call add_reals(total, p%uv(:, k))
@@ -790,9 +787,11 @@ contains
                     end do
                 end do
             end associate
+            ns = ns / real((area(2) / TILE - area(1) / TILE + 1) * (area(4) / TILE - area(3) / TILE + 1))
             do ty = area(3) / TILE - s%area(3) / TILE + 1, area(4) / TILE - s%area(3) / TILE + 1
                 do tx = area(1) / TILE - s%area(1) / TILE + 1, area(2) / TILE - s%area(1) / TILE + 1
                     call add(s%sums(tx, ty), total)
+                    s%cost(tx, ty) = s%cost(tx, ty) + ns
                 end do
             end do
         end do
@@ -812,6 +811,7 @@ contains
         real(c_float), intent(in) :: box(4), uv(4)
         integer :: tx, ty, a, b, columns(2), rows(2)
         integer(int64) :: total
+        real :: ns
         total = own
         associate (t => r%textures(id))
             columns = texel_tiles(area(1), area(2), box(1), box(3), uv(1), uv(3), t%width)
@@ -822,9 +822,12 @@ contains
                 end do
             end do
         end associate
+        ns = (NS_ITEM + NS_MIXED * pixels_in(area)) / real((area(2) / TILE - area(1) / TILE + 1) * &
+            (area(4) / TILE - area(3) / TILE + 1))
         do ty = area(3) / TILE + 1, area(4) / TILE + 1
             do tx = area(1) / TILE + 1, area(2) / TILE + 1
                 call add(r%sums(tx, ty), total)
+                r%cost(tx, ty) = r%cost(tx, ty) + ns
             end do
         end do
         if (area(1) == clip(1) .or. area(2) == clip(1) + clip(3) - 1 .or. area(3) == clip(2) .or. &
@@ -841,6 +844,7 @@ contains
         integer :: tx, ty, a, b, rows(2), inner_columns(2), inner_rows(2)
         integer :: columns(2, area(1) / TILE:area(2) / TILE)
         integer(int64) :: total
+        real :: ns
         do tx = area(1) / TILE, area(2) / TILE
             columns(:, tx) = texel_tiles(max(area(1), tx * TILE), min(area(2), (tx + 1) * TILE - 1), &
                 box(1), box(3), uv(1), uv(3), r%textures(id)%width)
@@ -851,11 +855,15 @@ contains
             rows = texel_tiles(max(area(3), ty * TILE), min(area(4), (ty + 1) * TILE - 1), &
                 box(2), box(4), uv(2), uv(4), r%textures(id)%height)
             do tx = area(1) / TILE, area(2) / TILE
+                ns = NS_MIXED
                 if (is_plain .and. tx >= inner_columns(1) .and. tx <= inner_columns(2) .and. &
                     ty >= inner_rows(1) .and. ty <= inner_rows(2)) then
-                    if (all(r%textures(id)%opaque(columns(1, tx):columns(2, tx), rows(1):rows(2)))) &
+                    if (all(r%textures(id)%opaque(columns(1, tx):columns(2, tx), rows(1):rows(2)))) then
                         call cover_tile(r, tx, ty)
+                        ns = NS_COPY
+                    end if
                 end if
+                r%cost(tx + 1, ty + 1) = r%cost(tx + 1, ty + 1) + ns * TILE**2
                 total = r%sums(tx + 1, ty + 1)
                 call add(total, own)
                 do b = rows(1), rows(2)
