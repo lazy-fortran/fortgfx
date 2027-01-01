@@ -21,6 +21,7 @@ module fortgfx_cpu
         cpu_texture_share, cpu_texture_release, cpu_layer_set, cpu_layer_release
     ! For fortgfx_card, which paints the same changes another way
     public :: cpu_find_changes, cpu_paint, cpu_work, texels_of, areas_of, TILE
+    public :: cpu_paint_strip
 
     type :: cpu_texture_t
         integer :: width = 0, height = 0
@@ -73,6 +74,7 @@ module fortgfx_cpu
     type :: gfx_cpu_t
         integer :: width = 0, height = 0
         integer(int8), allocatable :: rgba(:, :, :) ! (4, width, height), the frame
+        integer(int8), allocatable, private :: strip(:, :, :) ! see cpu_paint_strip
         type(cpu_texture_t), allocatable :: textures(:)
         type(cpu_layer_t), allocatable :: layers(:)
         !! What the last cpu_render changed: x, y, width, height of each part.
@@ -173,16 +175,21 @@ contains
         end associate
     end subroutine cpu_texture_update
 
-    subroutine cpu_texture_share(r, id, texels, areas)
+    subroutine cpu_texture_share(r, id, texels, areas, is_opaque)
         !! The texture shows these texels, R, G, B, A in memory, without a copy.
         !! They stay where they are and as they are until the last picture with
         !! them is painted. Only the areas (x, y from 0, width, height) differ
-        !! from what the texture showed before.
+        !! from what the texture showed before. is_opaque: the texels cover what
+        !! is below them, whatever their A is. To find that out costs a look at each.
         type(gfx_cpu_t), intent(inout) :: r
         integer, intent(in) :: id
         integer(c_int32_t), intent(in), contiguous, target :: texels(:, :)
         integer, intent(in) :: areas(:, :)
+        logical, intent(in), optional :: is_opaque
         integer :: k, tx, ty
+        logical :: is_known
+        is_known = .false.
+        if (present(is_opaque)) is_known = is_opaque
         r%changes = r%changes + 1
         associate (t => r%textures(id))
             if (size(texels, 1) /= t%width .or. size(texels, 2) /= t%height) return
@@ -192,7 +199,13 @@ contains
                 if (areas(3, k) <= 0 .or. areas(4, k) <= 0) cycle
                 do ty = max(0, areas(2, k)) / TILE, (min(t%height, areas(2, k) + areas(4, k)) - 1) / TILE
                     do tx = max(0, areas(1, k)) / TILE, (min(t%width, areas(1, k) + areas(3, k)) - 1) / TILE
-                        call note_tile(t, texels, tx, ty, r%changes)
+                        if (is_known) then
+                            t%version(tx + 1, ty + 1) = r%changes
+                            t%opaque(tx + 1, ty + 1) = .true.
+                        else
+                            call note_tile(t, texels, tx, ty, r%changes)
+                        end if
+                        t%newest = r%changes
                     end do
                 end do
             end do
@@ -316,6 +329,26 @@ contains
         end do
         !$omp end parallel do
     end subroutine cpu_paint
+
+    subroutine cpu_paint_strip(r, list, row, strip)
+        !! As cpu_paint, but only the changed tiles of this row of tiles, and the
+        !! strip is of no use after the next call: who shows it at once finds it
+        !! in the cache and needs no memory for a frame. The first row is 1, and
+        !! the rows come in their order.
+        type(gfx_cpu_t), intent(inout), target :: r
+        type(gfx_list_t), intent(in) :: list
+        integer, intent(in) :: row
+        integer(int8), pointer, contiguous, intent(out) :: strip(:, :, :) ! (4, width, TILE)
+        if (row == 1) call fill_bins(r, list)
+        if (allocated(r%strip)) then
+            if (size(r%strip, 2) /= r%width) deallocate (r%strip)
+        end if
+        if (.not. allocated(r%strip)) allocate (r%strip(4, r%width, TILE))
+        strip => r%strip
+        ! Painting counts from the first line of the frame
+        r%place = transfer(transfer(c_loc(r%strip), 0_int64) - 4_int64 * r%width * TILE * (row - 1), r%place)
+        call render_row(r, list, row)
+    end subroutine cpu_paint_strip
 
     pure real function cpu_work(r) result(ns)
         !! About the time that cpu_paint takes on one core of a desktop

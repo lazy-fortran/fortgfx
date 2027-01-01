@@ -42,6 +42,7 @@ program test_render
     call check_band_seams()
     call check_own_size()
     call check_transparent_tile()
+    call check_opaque_by_word()
     call check_changed_tiles()
     call check_small_change()
     call check_covered()
@@ -479,6 +480,31 @@ contains
         call cpu_render(c, l)
         call check(all(c%rgba == below), "a wholly transparent tile leaves the pixels below unchanged")
     end subroutine check_transparent_tile
+
+    subroutine check_opaque_by_word()
+        !! Shared texels hide what is below when their owner says so, and blend
+        !! with it by their A when nobody does.
+        type(gfx_list_t) :: l
+        type(gfx_cpu_t) :: c
+        integer(c_int32_t), target :: picture(40, 40)
+        integer :: t, all_of_it(4, 1)
+        logical :: hides
+        picture = 9 + 256 * (8 + 256 * 7)   ! R, G, B, and A is 0
+        all_of_it(:, 1) = [0, 0, 40, 40]
+        t = cpu_texture_create(c, 40, 40)
+        call gfx_list_reset(l, 80, 100, [0.2, 0.5, 0.75, 1.0])
+        call gfx_add_quad(l, [0, 0, 80, 100], t, .false., reshape([0.0, 0.0, 40.0, 0.0, 40.0, &
+            40.0, 0.0, 40.0], [2, 4]), reshape([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], [2, 4]), &
+            [1.0, 1.0, 1.0, 1.0])
+        call cpu_texture_share(c, t, picture, all_of_it)
+        call cpu_render(c, l)
+        call check(all(c%rgba(1, :, :) == 51_int8), "shared texels without A let through what is below")
+        call cpu_texture_share(c, t, picture, all_of_it, .true.)
+        call cpu_render(c, l)
+        hides = all(c%rgba(1, 1:40, 1:40) == 9_int8) .and. all(c%rgba(3, 1:40, 1:40) == 7_int8)
+        call check(hides .and. c%rgba(1, 41, 40) == 51_int8 .and. c%rgba(1, 40, 41) == 51_int8, &
+            "and hide it by the word of their owner")
+    end subroutine check_opaque_by_word
 
     subroutine check_band_seams()
         !! Frames are drawn in bands of rows. Moving the content down by 13 rows

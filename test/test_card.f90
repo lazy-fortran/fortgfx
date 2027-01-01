@@ -205,6 +205,8 @@ contains
         type(gfx_cpu_t) :: fresh
         integer :: other, diff(4, w, h)
         logical :: is_new
+        integer :: row
+        integer(int8), pointer, contiguous :: pixels(:, :, :)
         other = cpu_texture_create(fresh, size(texels, 2), size(texels, 3))
         do while (other /= id)
             other = cpu_texture_create(fresh, size(texels, 2), size(texels, 3))
@@ -221,11 +223,39 @@ contains
             if (is_new .and. allocated(lent)) deallocate (lent)
             if (is_new) allocate (lent(4, w, h), source=85_int8)
             call cpu_find_changes(kept, list, is_new)
-            call card_paint(card, kept, list, c_loc(lent))
+            if (mod(n, 2) == 0) then
+                call card_paint(card, kept, list, c_loc(lent))
+            else if (card_paints(card, kept, list, pixels)) then
+                do row = 1, kept%nareas
+                    associate (a => kept%areas(:, row))
+                        lent(:, a(1) + 1:a(1) + a(3), a(2) + 1:a(2) + a(4)) = pixels(:, a(1) + 1:a(1) + a(3), a(2) + 1:a(2) + a(4))
+                    end associate
+                end do
+            else if (kept%nareas > 0) then
+                do row = 1, (h - 1) / TILE + 1
+                    call cpu_paint_strip(kept, list, row, pixels)
+                    call take_strip(pixels, TILE * (row - 1))
+                end do
+            end if
             diff = abs(iand(int(lent), 255) - iand(int(fresh%rgba), 255))
         end if
         worst = max(worst, maxval(diff))
         if (maxval(diff) > MAX_DIFF .or. count(any(diff > 2, dim=1)) > MAX_ROUGH * w * h) wrong = wrong + 1
     end subroutine compare
+
+    subroutine take_strip(pixels, above)
+        integer(int8), intent(in) :: pixels(:, :, :)
+        integer, intent(in) :: above
+        integer :: k, x, y
+        do k = 1, kept%nareas
+            associate (a => kept%areas(:, k))
+                do y = max(above, a(2)) + 1, min(above + TILE, a(2) + a(4))
+                    do x = a(1) + 1, a(1) + a(3)
+                        lent(:, x, y) = pixels(:, x, y - above)
+                    end do
+                end do
+            end associate
+        end do
+    end subroutine take_strip
 
 end program test_card
