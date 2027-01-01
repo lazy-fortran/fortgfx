@@ -103,7 +103,8 @@ contains
             call card_render(later, cpu, one)
             if (any(iand(int(later%rgba(:, 40, 10)), 255) /= [0, 255, 0, 255])) error stop "the picture was lost"
             if (abs(iand(int(later%rgba(1, 5, 10)), 255) - 51 * k) > 1) error stop "the change was not painted"
-            if (k < 3 .and. later%active) error stop "the GPU came too early"
+            if (k < 3 .and. (later%active .or. later%is_wanted)) error stop "the GPU came too early"
+            if (k >= 3 .and. .not. later%is_wanted) error stop "large frames want no GPU"
             if (later%active .and. later%frames /= k - 2) error stop "the GPU did not paint"
         end do
         call card_close(later)

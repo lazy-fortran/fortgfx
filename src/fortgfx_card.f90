@@ -17,7 +17,7 @@ module fortgfx_card
     private
     public :: gfx_card_t, card_open, card_open_later, card_render, card_close
 
-    integer, parameter :: LARGE_FRAMES = 3 ! before a GPU is opened for them
+    integer, parameter :: LARGE_FRAMES = 3 ! before a GPU is opened for them, each within a second of the last
     ! Nanoseconds of a frame on the GPU: of itself, of each pixel that comes
     ! back and of each new texel. Measured with a GeForce RTX 5060 Ti.
     real, parameter :: NS_FRAME = 60000.0, NS_BACK = 0.2, NS_TEXEL = 0.3
@@ -30,8 +30,12 @@ module fortgfx_card
         real :: least_gain = 1.0
         integer :: frames = 0 ! that the GPU has painted
         type(gfx_gpu_t) :: gpu
+        !! Large frames followed each other: a GPU is worth its start. The owner of
+        !! a window that a GPU can draw on opens that one, and paints no more here.
+        logical :: is_wanted = .false.
         logical, private :: opens_later = .false.
         integer, private :: large = 0
+        integer(int64), private :: last_large = 0
         logical, private :: is_own = .false. ! rgba is memory of this module, not of the GPU
         integer(int64), allocatable, private :: textures(:), layers(:) ! versions that the GPU has
     end type gfx_card_t
@@ -65,6 +69,7 @@ contains
         c%is_own = .false.
         c%active = .false.
         c%opens_later = .false.
+        c%is_wanted = .false.
         c%large = 0
     end subroutine card_close
 
@@ -80,20 +85,27 @@ contains
         call cpu_find_changes(r, list, is_new)
         if (r%nareas == 0) return
         is_painted = .false.
-        if (c%active .or. c%opens_later) then
-            if (cpu_work(r) > c%least_gain * gpu_work(c, r, list)) then
-                if (c%opens_later) call open_later(c)
-                if (c%active) call paint_on_gpu(c, r, list, is_painted)
-            end if
+        if (cpu_work(r) > c%least_gain * gpu_work(c, r, list)) then
+            if (.not. (c%active .or. c%is_wanted)) call count_large(c)
+            if (c%is_wanted .and. c%opens_later) call open_later(c)
+            if (c%active) call paint_on_gpu(c, r, list, is_painted)
         end if
         if (.not. is_painted) call cpu_paint(r, list, c_loc(c%rgba))
     end subroutine card_render
 
+    subroutine count_large(c)
+        type(gfx_card_t), intent(inout) :: c
+        integer(int64) :: now, rate
+        call system_clock(now, rate)
+        if (now - c%last_large > rate) c%large = 0
+        c%last_large = now
+        c%large = c%large + 1
+        c%is_wanted = c%large >= LARGE_FRAMES
+    end subroutine count_large
+
     subroutine open_later(c)
         type(gfx_card_t), intent(inout) :: c
         integer(int8), pointer, contiguous :: before(:, :, :)
-        c%large = c%large + 1
-        if (c%large < LARGE_FRAMES) return
         before => c%rgba
         if (.not. card_open(c, size(before, 2), size(before, 3))) return
         call c_f_pointer(c%gpu%readback%mapped, c%rgba, shape(before))

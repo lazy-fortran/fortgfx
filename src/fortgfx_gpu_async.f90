@@ -11,9 +11,9 @@ module fortgfx_gpu_async
     end type
 #ifndef FORTGFX_FORTOS
     interface
-        type(c_ptr) function start(work, data) bind(C, name="fortgfx_start")
+        type(c_ptr) function start(work, data, wake) bind(C, name="fortgfx_start")
             import c_ptr, c_funptr
-            type(c_funptr), value :: work
+            type(c_funptr), value :: work, wake
             type(c_ptr), value :: data
         end function
         integer(c_int) function gpu_start_ready(job) bind(C, name="fortgfx_ready")
@@ -29,9 +29,9 @@ module fortgfx_gpu_async
 #endif
 contains
 #ifdef FORTGFX_FORTOS
-    type(c_ptr) function start(work, data)
+    type(c_ptr) function start(work, data, wake)
         !! There is no thread, so nothing starts.
-        type(c_funptr), value :: work
+        type(c_funptr), value :: work, wake
         type(c_ptr), value :: data
         start = c_null_ptr
     end function
@@ -46,11 +46,14 @@ contains
         finish = -1
     end function
 #endif
-    function gpu_start_window(device, connection, window, width, height) result(job)
+    function gpu_start_window(device, connection, window, width, height, wake) result(job)
+        !! `wake`, a C procedure without arguments, is called from the thread once
+        !! the request is ready.
         type(gfx_gpu_t), intent(inout), target :: device
         type(c_ptr), intent(in) :: connection
         integer(c_int32_t), intent(in) :: window
         integer, intent(in) :: width, height
+        type(c_funptr), intent(in) :: wake
         type(c_ptr) :: job
         type(request_t), pointer :: request
         allocate(request)
@@ -59,7 +62,7 @@ contains
         request%window = window
         request%width = width
         request%height = height
-        job = start(c_funloc(initialize), c_loc(request))
+        job = start(c_funloc(initialize), c_loc(request), wake)
         if (.not. c_associated(job)) deallocate(request)
     end function
     integer(c_int) function initialize(data) bind(C) result(status)
