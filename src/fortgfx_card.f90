@@ -15,7 +15,7 @@ module fortgfx_card
         gpu_texture_make, gpu_texels_update, gpu_texture_release, gpu_layer_set, gpu_layer_release
     implicit none
     private
-    public :: gfx_card_t, card_open, card_open_later, card_render, card_paint, card_close
+    public :: gfx_card_t, card_open, card_open_later, card_render, card_paint, card_paints, card_close
 
     integer, parameter :: LARGE_FRAMES = 3 ! before a GPU is opened for them, each within a second of the last
     ! Nanoseconds of a frame on the GPU: of itself, of each pixel that comes
@@ -101,27 +101,38 @@ contains
         type(c_ptr), intent(in) :: place
         integer(int32), pointer, contiguous :: from(:, :), to(:, :)
         integer :: k, y
+        integer(int8), pointer, contiguous :: pixels(:, :, :)
         if (r%nareas == 0) return
-        call drop_frame(c)
-        if (is_for_gpu(c, r, list)) then
-            call fit_gpu(c, list%width, list%height)
-            if (c%active) then
-                if (is_painted_on_gpu(c, r, list)) then
-                    call c_f_pointer(c%gpu%readback%mapped, from, [list%width, list%height])
-                    call c_f_pointer(place, to, [list%width, list%height])
-                    do k = 1, r%nareas
-                        associate (a => r%areas(:, k))
-                            do y = a(2) + 1, a(2) + a(4)
-                                to(a(1) + 1:a(1) + a(3), y) = from(a(1) + 1:a(1) + a(3), y)
-                            end do
-                        end associate
-                    end do
-                    return
-                end if
-            end if
+        if (.not. card_paints(c, r, list, pixels)) then
+            call cpu_paint(r, list, place)
+            return
         end if
-        call cpu_paint(r, list, place)
+        call c_f_pointer(c_loc(pixels), from, [list%width, list%height])
+        call c_f_pointer(place, to, [list%width, list%height])
+        do k = 1, r%nareas
+            associate (a => r%areas(:, k))
+                do y = a(2) + 1, a(2) + a(4)
+                    to(a(1) + 1:a(1) + a(3), y) = from(a(1) + 1:a(1) + a(3), y)
+                end do
+            end associate
+        end do
     end subroutine card_paint
+
+    logical function card_paints(c, r, list, pixels) result(is_painted)
+        !! The GPU was faster for what cpu_find_changes found and has painted
+        !! r%areas of `pixels`. Otherwise this is for the processor.
+        type(gfx_card_t), intent(inout) :: c
+        type(gfx_cpu_t), intent(inout) :: r
+        type(gfx_list_t), intent(in) :: list
+        integer(int8), pointer, contiguous, intent(out) :: pixels(:, :, :)
+        nullify (pixels)
+        is_painted = .false.
+        call drop_frame(c)
+        if (.not. is_for_gpu(c, r, list)) return
+        call fit_gpu(c, list%width, list%height)
+        if (c%active) is_painted = is_painted_on_gpu(c, r, list)
+        if (is_painted) call c_f_pointer(c%gpu%readback%mapped, pixels, [4, list%width, list%height])
+    end function card_paints
 
     logical function is_for_gpu(c, r, list) result(answer)
         !! The GPU is there and is faster for this. It is opened once it is worth its start.
