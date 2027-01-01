@@ -2,7 +2,7 @@ program test_card
     !! A frame that processor and GPU paint in turn equals, within rounding,
     !! the one that the processor alone paints anew. From one picture to the
     !! next items, texels, layers and sizes change.
-    use iso_c_binding, only: c_float
+    use iso_c_binding, only: c_float, c_loc
     use iso_fortran_env, only: int8
     use fortgfx_list
     use fortgfx_cpu
@@ -16,6 +16,7 @@ program test_card
     type(gfx_card_t) :: card
     type(gfx_list_t) :: list, flat ! the same pictures in pieces and one by one
     integer(int8), allocatable :: texels(:, :, :)
+    integer(int8), allocatable, target :: lent(:, :, :) ! memory of somebody else for the second half of the pictures
     real :: at(4, ITEMS), tone(4, ITEMS), corner(ITEMS), r(12)
     real(c_float) :: layer(16, 3), view(12)
     integer :: clip(4, ITEMS), n, k, state(64), wrong, id, w, h, worst
@@ -203,15 +204,26 @@ contains
     subroutine compare()
         type(gfx_cpu_t) :: fresh
         integer :: other, diff(4, w, h)
+        logical :: is_new
         other = cpu_texture_create(fresh, size(texels, 2), size(texels, 3))
         do while (other /= id)
             other = cpu_texture_create(fresh, size(texels, 2), size(texels, 3))
         end do
         call cpu_texture_update(fresh, other, 0, 0, texels)
         call cpu_layer_set(fresh, 1, layer, 3)
-        call card_render(card, kept, list)
         call cpu_render(fresh, flat)
-        diff = abs(iand(int(card%rgba), 255) - iand(int(fresh%rgba), 255))
+        if (n <= PICTURES / 2) then
+            call card_render(card, kept, list)
+            diff = abs(iand(int(card%rgba), 255) - iand(int(fresh%rgba), 255))
+        else
+            is_new = .not. allocated(lent)
+            if (.not. is_new) is_new = size(lent, 2) /= w .or. size(lent, 3) /= h
+            if (is_new .and. allocated(lent)) deallocate (lent)
+            if (is_new) allocate (lent(4, w, h), source=85_int8)
+            call cpu_find_changes(kept, list, is_new)
+            call card_paint(card, kept, list, c_loc(lent))
+            diff = abs(iand(int(lent), 255) - iand(int(fresh%rgba), 255))
+        end if
         worst = max(worst, maxval(diff))
         if (maxval(diff) > MAX_DIFF .or. count(any(diff > 2, dim=1)) > MAX_ROUGH * w * h) wrong = wrong + 1
     end subroutine compare
