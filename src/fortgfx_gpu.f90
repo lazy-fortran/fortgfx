@@ -108,9 +108,12 @@ contains
 
 #ifdef FORTGFX_FORTOS
     type(c_ptr) function c_memcpy(dst, src, n)
-        !! Never called, since no device opens.
         type(c_ptr), value :: dst, src
         integer(c_size_t), value :: n
+        integer(int8), pointer, contiguous :: to(:), from(:)
+        call c_f_pointer(dst, to, [n])
+        call c_f_pointer(src, from, [n])
+        to = from
         c_memcpy = dst
     end function c_memcpy
 
