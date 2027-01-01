@@ -10,7 +10,7 @@ module fortgfx_cpu
     !! pictures and versions of the texels behind them. A tile whose sum is that
     !! of the last frame keeps its pixels. What lies below an opaque item that
     !! covers the whole tile is neither summed nor painted.
-    use iso_c_binding, only: c_float, c_int32_t, c_f_pointer, c_loc
+    use iso_c_binding, only: c_float, c_int32_t, c_ptr, c_null_ptr, c_f_pointer, c_loc
     use iso_fortran_env, only: int8, int32, int64
     use fortgfx_list
     use fortgfx_rows, only: row_fill, row_pairs, row_texels, row_copy, over, mixed, &
@@ -19,6 +19,8 @@ module fortgfx_cpu
     private
     public :: gfx_cpu_t, cpu_render, cpu_texture_create, cpu_texture_update, &
         cpu_texture_share, cpu_texture_release, cpu_layer_set, cpu_layer_release
+    ! For fortgfx_card, which paints the same changes another way
+    public :: cpu_find_changes, cpu_paint, cpu_work, texels_of, areas_of, TILE
 
     type :: cpu_texture_t
         integer :: width = 0, height = 0
@@ -42,6 +44,7 @@ module fortgfx_cpu
         integer(int64) :: version = -1
         real(c_float) :: view(12) = 0
         integer, allocatable :: box(:, :) ! x0, x1, y0, y1 of each shape
+        real :: cost = 0.0
     end type placed_t
 
     type :: items_t
@@ -67,8 +70,10 @@ module fortgfx_cpu
         integer, allocatable :: areas(:, :)
         integer(int64), private :: changes = 0 ! of textures and layers, never the same number twice
         integer(int64), allocatable, private :: sums(:, :), last_sums(:, :)
+        type(c_ptr), private :: place = c_null_ptr ! of the frame that is painted
         integer, allocatable, private :: bottom(:, :) ! the item that covers the whole tile, 0: none
         logical, allocatable, private :: changed(:, :)
+        real, private :: cost = 0.0 ! of all items, see cpu_work
         type(items_t), private :: items
         type(placed_t), allocatable, private :: placed(:)
         integer, private :: nplaced = 0
@@ -78,6 +83,9 @@ module fortgfx_cpu
     ! Pixels of a tile in both directions. Each row of tiles is drawn by one
     ! thread, all batches in order.
     integer, parameter :: TILE = 32
+    ! Nanoseconds of an item and of each of its pixels, measured with one core
+    ! of a Ryzen 9 5950X. Only for the choice between CPU and GPU.
+    real, parameter :: NS_ITEM = 20.0, NS_COPY = 0.13, NS_BOX = 0.8, NS_CURVE = 2.0, NS_MIXED = 3.0
     integer, parameter :: NOTHING(4) = [1, 0, 1, 0] ! an area without pixels
     integer, parameter :: UPRIGHT = 4 ! kind of an item: a picture of two triangles
     integer(int64), parameter :: COVERED = 1 ! first sum of a tile below which nothing is seen
@@ -254,17 +262,40 @@ contains
 
     subroutine cpu_render(r, list)
         !! The frame is in r%rgba, all of it. r%areas tells what changed.
+        type(gfx_cpu_t), intent(inout), target :: r
+        type(gfx_list_t), intent(in) :: list
+        logical :: is_new
+        is_new = .not. allocated(r%rgba)
+        if (.not. is_new) is_new = size(r%rgba, 2) /= list%width .or. size(r%rgba, 3) /= list%height
+        if (is_new) then
+            if (allocated(r%rgba)) deallocate (r%rgba)
+            allocate (r%rgba(4, list%width, list%height))
+        end if
+        call cpu_find_changes(r, list, is_new)
+        if (r%nareas > 0) call cpu_paint(r, list, c_loc(r%rgba))
+    end subroutine cpu_render
+
+    subroutine cpu_find_changes(r, list, is_new)
+        !! What differs from the last list, in r%areas. is_new: all of it.
         type(gfx_cpu_t), intent(inout) :: r
         type(gfx_list_t), intent(in) :: list
-        integer :: ty
-        logical :: is_new
-        is_new = r%width /= list%width .or. r%height /= list%height .or. .not. allocated(r%rgba)
-        if (is_new) call set_size(r, list%width, list%height)
+        logical, intent(in) :: is_new
+        logical :: is_other_size
+        is_other_size = r%width /= list%width .or. r%height /= list%height .or. .not. allocated(r%sums)
+        if (is_other_size) call set_size(r, list%width, list%height)
         call sum_list(r, list)
-        r%changed = is_new .or. r%sums /= r%last_sums
+        r%changed = is_new .or. is_other_size .or. r%sums /= r%last_sums
         r%last_sums = r%sums
-        r%nareas = 0
-        if (.not. any(r%changed)) return
+        call areas_of(r%changed, r%width, r%height, r%areas, r%nareas)
+    end subroutine cpu_find_changes
+
+    subroutine cpu_paint(r, list, place)
+        !! Paints what cpu_find_changes found into the frame at this place.
+        type(gfx_cpu_t), intent(inout) :: r
+        type(gfx_list_t), intent(in) :: list
+        type(c_ptr), intent(in) :: place
+        integer :: ty
+        r%place = place
         call fill_bins(r)
         ! Rows of tiles own disjoint pixels, so they are drawn in parallel and
         ! each pixel still receives its fragments in list order.
@@ -273,20 +304,27 @@ contains
             call render_row(r, list, ty)
         end do
         !$omp end parallel do
-        call note_areas(r, r%changed)
-    end subroutine cpu_render
+    end subroutine cpu_paint
+
+    pure real function cpu_work(r) result(ns)
+        !! About the time that cpu_paint takes on one core of a desktop
+        !! computer, in nanoseconds.
+        type(gfx_cpu_t), intent(in) :: r
+        ns = r%cost * real(count(r%changed)) / real(size(r%changed))
+    end function cpu_work
 
     subroutine set_size(r, width, height)
         type(gfx_cpu_t), intent(inout) :: r
         integer, intent(in) :: width, height
         integer :: columns, rows
-        if (allocated(r%rgba)) deallocate (r%rgba, r%sums, r%last_sums, r%bottom, r%changed)
+        if (allocated(r%sums)) deallocate (r%sums, r%last_sums, r%bottom, r%changed)
         r%width = width
         r%height = height
         columns = (width - 1) / TILE + 1
         rows = (height - 1) / TILE + 1
-        allocate (r%rgba(4, width, height), r%sums(columns, rows), r%last_sums(columns, rows), &
-            r%bottom(columns, rows), r%changed(columns, rows))
+        allocate (r%sums(columns, rows), r%last_sums(columns, rows), source=0_int64)
+        allocate (r%bottom(columns, rows), source=0)
+        allocate (r%changed(columns, rows), source=.true.)
     end subroutine set_size
 
     subroutine next_run(marks, first, last)
@@ -306,39 +344,36 @@ contains
         end do
     end subroutine next_run
 
-    subroutine note_areas(r, changed)
-        type(gfx_cpu_t), intent(inout) :: r
-        logical, intent(in) :: changed(:, :)
-        integer, allocatable :: more(:, :)
+    subroutine areas_of(marks, width, height, areas, n)
+        !! The marked tiles of something of this size as n areas: x, y, width, height.
+        logical, intent(in) :: marks(:, :)
+        integer, intent(in) :: width, height
+        integer, allocatable, intent(inout) :: areas(:, :)
+        integer, intent(out) :: n
         integer :: ty, first, last, k, a(4)
-        r%nareas = 0
-        if (.not. allocated(r%areas)) allocate (r%areas(4, 32))
-        do ty = 1, size(changed, 2)
+        n = 0
+        if (.not. allocated(areas)) allocate (areas(4, 32))
+        do ty = 1, size(marks, 2)
             last = 0
             rows: do
-                call next_run(changed(:, ty), first, last)
+                call next_run(marks(:, ty), first, last)
                 if (first == 0) exit
                 a = [(first - 1) * TILE, (ty - 1) * TILE, 0, 0]
-                a(3) = min(r%width, last * TILE) - a(1)
-                a(4) = min(r%height, ty * TILE) - a(2)
+                a(3) = min(width, last * TILE) - a(1)
+                a(4) = min(height, ty * TILE) - a(2)
                 ! The same columns as in the row above make one area.
-                do k = 1, r%nareas
-                    if (r%areas(1, k) == a(1) .and. r%areas(3, k) == a(3) .and. &
-                        r%areas(2, k) + r%areas(4, k) == a(2)) then
-                        r%areas(4, k) = r%areas(4, k) + a(4)
+                do k = 1, n
+                    if (areas(1, k) == a(1) .and. areas(3, k) == a(3) .and. areas(2, k) + areas(4, k) == a(2)) then
+                        areas(4, k) = areas(4, k) + a(4)
                         cycle rows
                     end if
                 end do
-                if (r%nareas == size(r%areas, 2)) then
-                    allocate (more(4, 2 * r%nareas))
-                    more(:, 1:r%nareas) = r%areas
-                    call move_alloc(more, r%areas)
-                end if
-                r%nareas = r%nareas + 1
-                r%areas(:, r%nareas) = a
+                if (n == size(areas, 2)) call double_boxes(areas)
+                n = n + 1
+                areas(:, n) = a
             end do rows
         end do
-    end subroutine note_areas
+    end subroutine areas_of
 
     ! --- sums of the tiles ---------------------------------------------------------
 
@@ -355,10 +390,13 @@ contains
     pure subroutine add_reals(total, v)
         integer(int64), intent(inout) :: total
         real(c_float), intent(in) :: v(:)
+        integer(int64) :: two
         integer :: k
-        do k = 1, size(v)
-            call add(total, int(transfer(v(k), 0_c_int32_t), int64))
+        do k = 1, size(v) - 1, 2
+            two = ishft(int(transfer(v(k), 0_c_int32_t), int64), 32)
+            call add(total, ieor(two, int(transfer(v(k + 1), 0_c_int32_t), int64)))
         end do
+        if (mod(size(v), 2) == 1) call add(total, int(transfer(v(size(v)), 0_c_int32_t), int64))
     end subroutine add_reals
 
     subroutine sum_list(r, list)
@@ -369,6 +407,7 @@ contains
         integer :: b, k, area(4)
         integer(int64) :: start, own
         r%items%count = 0
+        r%cost = real(r%width) * real(r%height) * NS_COPY
         r%nplaced = 0
         r%bottom = 0
         start = 0
@@ -388,6 +427,7 @@ contains
                         own = start
                         call add_reals(own, list%shapes(:, k))
                         call add_item(r%items, GFX_SHAPES, b, k, area)
+                        r%cost = r%cost + shape_cost(list%shapes(:, k), area)
                         call add_to_tiles(r, area, opaque_part(list%shapes(:, k), area), bt%clip, own)
                     end do
                 case (GFX_LAYER)
@@ -403,6 +443,7 @@ contains
                     if (area(1) > area(2) .or. area(3) > area(4)) cycle
                     call place_layer(r, bt%layer, bt%view)
                     call add_item(r%items, GFX_LAYER, b, r%nplaced, area)
+                    r%cost = r%cost + r%placed(r%nplaced)%cost
                     call add_to_tiles(r, area, NOTHING, bt%clip, own)
                 case (GFX_TEXTURED)
                     call sum_pictures(r, list, b)
@@ -466,14 +507,29 @@ contains
                 if (size(p%box, 2) /= layer%count) deallocate (p%box)
             end if
             if (.not. allocated(p%box)) allocate (p%box(4, layer%count))
+            p%cost = 0.0
             do k = 1, layer%count
                 p%box(:, k) = shape_area(layer%shapes(:, k), view)
+                p%cost = p%cost + shape_cost(layer%shapes(:, k), p%box(:, k))
             end do
             p%layer = id
             p%version = layer%version
             p%view = view
         end associate
     end subroutine place_layer
+
+    pure real function shape_cost(s, area) result(ns)
+        real(c_float), intent(in) :: s(16)
+        integer, intent(in) :: area(4)
+        ns = NS_CURVE
+        if (nint(s(15)) == GFX_RECT) ns = NS_BOX
+        ns = NS_ITEM + ns * pixels_in(area)
+    end function shape_cost
+
+    pure real function pixels_in(area)
+        integer, intent(in) :: area(4)
+        pixels_in = real(area(2) - area(1) + 1) * real(area(4) - area(3) + 1)
+    end function pixels_in
 
     pure function opaque_part(s, area) result(part)
         !! A rectangle of pixels that the shape covers wholly, in the area.
@@ -570,10 +626,12 @@ contains
         integer(int64) :: start, own
         integer :: k, c, area(4)
         real(c_float) :: box(4), uv(4)
+        real :: ns
         associate (bt => list%batches(b))
             if (.not. allocated(r%textures)) return
             if (bt%texture < 1 .or. bt%texture > size(r%textures)) return
             if (r%textures(bt%texture)%width <= 0) return
+            ns = merge(NS_COPY, NS_MIXED, all(r%textures(bt%texture)%opaque))
             start = bt%kind + merge(8, 0, bt%linear)
             call add(start, int(bt%texture, int64))
             k = bt%first + 1
@@ -588,8 +646,13 @@ contains
                             call add_reals(own, uv)
                             call add_reals(own, list%verts(5:8, list%idx(k) + 1))
                             call add_item(r%items, UPRIGHT, b, k, area)
-                            call add_picture(r, bt%texture, area, bt%clip, own, box, uv, &
-                                all(list%verts(5:8, list%idx(k) + 1) >= 1.0))
+                            r%cost = r%cost + NS_ITEM + ns * pixels_in(area)
+                            if (area(2) - area(1) < TILE .and. area(4) - area(3) < TILE) then
+                                call add_small_picture(r, bt%texture, area, bt%clip, own, box, uv)
+                            else
+                                call add_picture(r, bt%texture, area, bt%clip, own, box, uv, &
+                                    all(list%verts(5:8, list%idx(k) + 1) >= 1.0))
+                            end if
                         end if
                         k = k + 6
                         cycle
@@ -603,12 +666,40 @@ contains
                     end do
                     call add(own, r%textures(bt%texture)%newest)
                     call add_item(r%items, GFX_TEXTURED, b, k, area)
+                    r%cost = r%cost + NS_ITEM + NS_MIXED * pixels_in(area)
                     call add_to_tiles(r, area, NOTHING, bt%clip, own)
                 end if
                 k = k + 3
             end do
         end associate
     end subroutine sum_pictures
+
+    subroutine add_small_picture(r, id, area, clip, own, box, uv)
+        !! A letter or an icon, in four tiles at most: each counts all its texels.
+        type(gfx_cpu_t), intent(inout) :: r
+        integer, intent(in) :: id, area(4), clip(4)
+        integer(int64), intent(in) :: own
+        real(c_float), intent(in) :: box(4), uv(4)
+        integer :: tx, ty, a, b, columns(2), rows(2)
+        integer(int64) :: total
+        total = own
+        associate (t => r%textures(id))
+            columns = texel_tiles(area(1), area(2), box(1), box(3), uv(1), uv(3), t%width)
+            rows = texel_tiles(area(3), area(4), box(2), box(4), uv(2), uv(4), t%height)
+            do b = rows(1), rows(2)
+                do a = columns(1), columns(2)
+                    call add(total, t%version(a, b))
+                end do
+            end do
+        end associate
+        do ty = area(3) / TILE + 1, area(4) / TILE + 1
+            do tx = area(1) / TILE + 1, area(2) / TILE + 1
+                call add(r%sums(tx, ty), total)
+            end do
+        end do
+        if (area(1) == clip(1) .or. area(2) == clip(1) + clip(3) - 1 .or. area(3) == clip(2) .or. &
+            area(4) == clip(2) + clip(4) - 1) call add_edges(r, area, clip)
+    end subroutine add_small_picture
 
     subroutine add_picture(r, id, area, clip, own, box, uv, is_plain)
         !! For each tile the versions of the texels that it shows.
@@ -888,7 +979,7 @@ contains
         integer(int32), pointer, contiguous :: frame(:, :)
         integer :: y
         if (x0 > x1 .or. y0 > y1 .or. c == 0) return
-        call c_f_pointer(c_loc(r%rgba), frame, [r%width, r%height])
+        call c_f_pointer(r%place, frame, [r%width, r%height])
         if (iand(ishft(c, -24), 255) == 255) then
             ! A copy of the first row costs less than writing each pixel.
             call row_fill(x1 - x0 + 1, frame(x0 + 1:x1 + 1, y0 + 1), c)
@@ -912,7 +1003,7 @@ contains
         integer(int64), pointer, contiguous :: pairs(:)
         integer :: first, last, a, b
         if (x0 > x1 .or. c == 0) return
-        call c_f_pointer(c_loc(r%rgba), pixels, [r%width * r%height])
+        call c_f_pointer(r%place, pixels, [r%width * r%height])
         first = y * r%width + x0
         last = y * r%width + x1
         if (iand(ishft(c, -24), 255) == 255) then
@@ -930,7 +1021,7 @@ contains
         a = first / 2 + 1
         b = (last + 1) / 2
         if (b < a) return
-        call c_f_pointer(c_loc(r%rgba), pairs, [r%width * r%height / 2])
+        call c_f_pointer(r%place, pairs, [r%width * r%height / 2])
         call row_pairs(b - a + 1, pairs(a:b), c)
     end subroutine paint_run
 
@@ -969,7 +1060,7 @@ contains
         integer(int32), intent(in) :: even, odd
         integer(int32), pointer, contiguous :: frame(:, :)
         integer :: x, y
-        call c_f_pointer(c_loc(r%rgba), frame, [r%width, r%height])
+        call c_f_pointer(r%place, frame, [r%width, r%height])
         do y = area(3), area(4)
             do x = area(1), area(2)
                 frame(x + 1, y + 1) = over(merge(even, odd, mod(x + y, 2) == 0), frame(x + 1, y + 1))
@@ -991,7 +1082,7 @@ contains
         real :: half(2), centre(2), radius, deep, reach, dy
         integer :: y, m0, m1
         logical :: is_straight, is_known
-        call c_f_pointer(c_loc(r%rgba), frame, [r%width, r%height])
+        call c_f_pointer(r%place, frame, [r%width, r%height])
         half = 0.5 * box(3:4)
         centre = box(1:2) + half
         radius = min(corner, half(1), half(2))
@@ -1073,7 +1164,7 @@ contains
         real :: ax, ay, px, py, t, d, square
         integer :: x, y, x0, x1
         logical :: is_uniform
-        call c_f_pointer(c_loc(r%rgba), frame, [r%width, r%height])
+        call c_f_pointer(r%place, frame, [r%width, r%height])
         ax = ends(3) - ends(1)
         ay = ends(4) - ends(2)
         square = max(ax * ax + ay * ay, 1e-6)
@@ -1118,7 +1209,7 @@ contains
         integer(int32), pointer, contiguous :: frame(:, :)
         real :: dy, reach
         integer :: y, x0, x1, m0, m1
-        call c_f_pointer(c_loc(r%rgba), frame, [r%width, r%height])
+        call c_f_pointer(r%place, frame, [r%width, r%height])
         do y = area(3), area(4)
             dy = y + 0.5 - centre(2)
             if (abs(dy) >= radius + 0.5) cycle
@@ -1181,7 +1272,7 @@ contains
         tint%premultiplied = colour_pixel(premul(max(0.0, min(1.0, col)), 1.0))
         tint%plain = all(tint%straight(1:3) == 255)
 
-        call c_f_pointer(c_loc(r%rgba), frame, [r%width, r%height])
+        call c_f_pointer(r%place, frame, [r%width, r%height])
         call texels_of(r%textures(texture), tex)
         if (.not. associated(tex)) return
         step = (uv(3:4) - uv(1:2)) * real([w, h]) / (box(3:4) - box(1:2))
@@ -1427,10 +1518,12 @@ contains
         type(gfx_cpu_t), intent(inout) :: r
         integer, intent(in) :: x, y
         real, intent(in) :: src(4)
+        integer(int32), pointer, contiguous :: frame(:, :)
         integer(int32) :: s
         s = colour_pixel(src)
         if (s == 0) return
-        r%rgba(:, x + 1, y + 1) = transfer(over(s, transfer(r%rgba(:, x + 1, y + 1), s)), r%rgba(:, 1, 1))
+        call c_f_pointer(r%place, frame, [r%width, r%height])
+        frame(x + 1, y + 1) = over(s, frame(x + 1, y + 1))
     end subroutine blend
 
 end module fortgfx_cpu

@@ -15,11 +15,12 @@ module fortgfx_gpu
     private
     public :: gfx_gpu_t, gpu_open_window, gpu_open_metal, gpu_open_offscreen, gpu_close, gpu_resize, &
         gpu_render, gpu_read, gpu_texture_create, gpu_texture_update, gpu_texture_release, &
+        gpu_texture_make, gpu_texels_update, gpu_finish, &
         gpu_layer_set, gpu_layer_release, gpu_device_name
 
     integer(c_int), parameter :: FMT_RGBA8 = 37, FMT_BGRA8 = 44
     integer(c_int32_t), parameter :: MEM_DEVICE_LOCAL = 1, MEM_HOST_VISIBLE = 2, &
-        MEM_HOST_COHERENT = 4
+        MEM_HOST_COHERENT = 4, MEM_HOST_CACHED = 8
     integer(c_int32_t), parameter :: BUF_TRANSFER_SRC = 1, BUF_TRANSFER_DST = 2, &
         BUF_STORAGE = 32, BUF_INDEX = 64, BUF_VERTEX = 128
     integer(c_int32_t), parameter :: IMG_TRANSFER_SRC = 1, IMG_TRANSFER_DST = 2, &
@@ -633,7 +634,12 @@ contains
         if (vkCreateBuffer(g%device, c_loc(info), c_null_ptr, b%buffer) /= VK_SUCCESS) return
         call vkGetBufferMemoryRequirements(g%device, b%buffer, req)
         alloc%size = req%size
-        alloc%type_index = memory_type(g, req%type_bits, ior(MEM_HOST_VISIBLE, MEM_HOST_COHERENT))
+        alloc%type_index = -1
+        ! The processor reads what the GPU writes here. That is slow without its cache.
+        if (usage == BUF_TRANSFER_DST) alloc%type_index = memory_type(g, req%type_bits, &
+            ior(MEM_HOST_CACHED, ior(MEM_HOST_VISIBLE, MEM_HOST_COHERENT)))
+        if (alloc%type_index < 0) alloc%type_index = memory_type(g, req%type_bits, &
+            ior(MEM_HOST_VISIBLE, MEM_HOST_COHERENT))
         if (alloc%type_index < 0) return
         if (vkAllocateMemory(g%device, alloc, c_null_ptr, b%memory) /= VK_SUCCESS) return
         if (vkBindBufferMemory(g%device, b%buffer, b%memory, 0_c_int64_t) /= VK_SUCCESS) return
@@ -717,9 +723,6 @@ contains
         !! An RGBA8 texture (straight alpha), sampled nearest or bilinear.
         type(gfx_gpu_t), intent(inout) :: g
         integer, intent(in) :: width, height
-        type(VkImageCreateInfo), target :: info
-        type(VkImageViewCreateInfo) :: vinfo
-        type(gpu_texture_t), allocatable :: grown(:)
         integer :: k
         id = 0
         do k = 1, size(g%textures)
@@ -728,9 +731,20 @@ contains
                 exit
             end if
         end do
-        if (id == 0) then
-            id = size(g%textures) + 1
-            allocate (grown(2 * size(g%textures)))
+        if (id == 0) id = size(g%textures) + 1
+        if (.not. gpu_texture_make(g, id, width, height)) id = 0
+    end function gpu_texture_create
+
+    logical function gpu_texture_make(g, id, width, height) result(ok)
+        !! The same with a number of the caller's choice that is free.
+        type(gfx_gpu_t), intent(inout) :: g
+        integer, intent(in) :: id, width, height
+        type(VkImageCreateInfo), target :: info
+        type(VkImageViewCreateInfo) :: vinfo
+        type(gpu_texture_t), allocatable :: grown(:)
+        ok = .false.
+        if (id > size(g%textures)) then
+            allocate (grown(max(id, 2 * size(g%textures))))
             grown(1:size(g%textures)) = g%textures
             call move_alloc(grown, g%textures)
         end if
@@ -742,7 +756,6 @@ contains
             info%usage = ior(IMG_SAMPLED, IMG_TRANSFER_DST)
             if (.not. image_with_memory(g, info, t%image, t%memory)) then
                 t%width = 0
-                id = 0
                 return
             end if
             vinfo%image = t%image
@@ -752,7 +765,8 @@ contains
             t%set_linear = sampler_set(g, t%view, g%linear)
             t%ready = .false.
         end associate
-    end function gpu_texture_create
+        ok = .true.
+    end function gpu_texture_make
 
     integer(c_int64_t) function sampler_set(g, view, sampler) result(set)
         type(gfx_gpu_t), intent(inout) :: g
@@ -780,12 +794,51 @@ contains
         integer(int8), intent(in), target :: rgba(:, :, :)
         integer(c_int64_t) :: bytes, offset
         integer(int8), pointer :: dst(:)
+        bytes = int(size(rgba), c_int64_t)
+        if (.not. stage_upload(g, id, x, y, size(rgba, 2), size(rgba, 3), offset)) return
+        call c_f_pointer(g%staging%mapped, dst, [offset + bytes])
+        if (is_contiguous(rgba)) then
+            if (.not. c_associated(c_memcpy(c_loc(dst(offset + 1)), c_loc(rgba), &
+                int(bytes, c_size_t)))) continue
+        else
+            dst(offset + 1:offset + bytes) = reshape(rgba, [bytes])
+        end if
+    end subroutine gpu_texture_update
+
+    logical function gpu_texels_update(g, id, area, texels) result(ok)
+        !! An area (x, y from 0, width, height) out of all texels of a texture,
+        !! each R, G, B, A in memory. False when there is no memory for it.
+        type(gfx_gpu_t), intent(inout) :: g
+        integer, intent(in) :: id, area(4)
+        integer(c_int32_t), intent(in), contiguous :: texels(:, :)
+        integer(c_int64_t) :: offset
+        integer(c_int32_t), pointer, contiguous :: dst(:)
+        integer :: row, at
+        ok = stage_upload(g, id, area(1), area(2), area(3), area(4), offset)
+        if (.not. ok) return
+        at = int(offset / 4)
+        call c_f_pointer(g%staging%mapped, dst, [at + area(3) * area(4)])
+        do row = area(2) + 1, area(2) + area(4)
+            dst(at + 1:at + area(3)) = texels(area(1) + 1:area(1) + area(3), row)
+            at = at + area(3)
+        end do
+    end function gpu_texels_update
+
+    logical function stage_upload(g, id, x, y, w, h, offset) result(ok)
+        !! Room for these pixels in the staging buffer. The next frame takes
+        !! them into the texture.
+        type(gfx_gpu_t), intent(inout) :: g
+        integer, intent(in) :: id, x, y, w, h
+        integer(c_int64_t), intent(out) :: offset
+        integer(c_int64_t) :: bytes
         type(upload_t), allocatable :: grown(:)
         type(gpu_buffer_t) :: bigger
+        ok = .false.
+        offset = 0
         if (id < 1 .or. id > size(g%textures)) return
         if (g%textures(id)%width == 0) return
-        bytes = int(size(rgba), c_int64_t)
-        if (bytes == 0) return
+        bytes = int(4, c_int64_t) * w * h
+        if (bytes <= 0) return
         ! The first upload after a frame waits for it: that frame's copies may
         ! still read the staging buffer this one starts to fill again.
         if (g%staging_used == 0) call wait_idle(g)
@@ -802,13 +855,6 @@ contains
             call free_buffer(g, g%staging)
             g%staging = bigger
         end if
-        call c_f_pointer(g%staging%mapped, dst, [offset + bytes])
-        if (is_contiguous(rgba)) then
-            if (.not. c_associated(c_memcpy(c_loc(dst(offset + 1)), c_loc(rgba), &
-                int(bytes, c_size_t)))) continue
-        else
-            dst(offset + 1:offset + bytes) = reshape(rgba, [bytes])
-        end if
         g%staging_used = offset + bytes
         if (g%nuploads == size(g%uploads)) then
             allocate (grown(2 * size(g%uploads)))
@@ -816,8 +862,9 @@ contains
             call move_alloc(grown, g%uploads)
         end if
         g%nuploads = g%nuploads + 1
-        g%uploads(g%nuploads) = upload_t(id, x, y, size(rgba, 2), size(rgba, 3), offset)
-    end subroutine gpu_texture_update
+        g%uploads(g%nuploads) = upload_t(id, x, y, w, h, offset)
+        ok = .true.
+    end function stage_upload
 
     subroutine gpu_texture_release(g, id)
         type(gfx_gpu_t), intent(inout) :: g
@@ -873,19 +920,22 @@ contains
 
     ! --- frames --------------------------------------------------------------------------------
 
-    logical function gpu_render(g, list) result(ok)
+    logical function gpu_render(g, list, areas) result(ok)
         !! Draw the list and present it (window) or keep it for gpu_read;
         !! false when the window's surface changed and the frame was dropped.
+        !! Offscreen, `areas` (x, y, width, height) are all that is kept.
         type(gfx_gpu_t), intent(inout) :: g
         type(gfx_list_t), intent(in) :: list
+        integer, intent(in), optional :: areas(:, :)
         integer(c_int32_t), target :: index, wait_stage
         integer(c_int64_t), target :: wait_sem, signal_sem, chain
         type(c_ptr), target :: buffers(1)
         type(VkSubmitInfo) :: submit
-        type(VkPresentInfoKHR) :: present
+        type(VkPresentInfoKHR) :: show
         type(VkCommandBufferBeginInfo) :: binfo
         integer(c_int64_t) :: image, view
         integer(c_int) :: res
+        integer :: k, box(4)
         ok = .false.
         if (.not. g%active) return
         call wait_idle(g)
@@ -910,15 +960,23 @@ contains
         call record_uploads(g)
         call barrier(g, image, LAYOUT_UNDEFINED, LAYOUT_COLOR, 0, ACCESS_COLOR_WRITE, &
             STAGE_COLOR_OUTPUT, STAGE_COLOR_OUTPUT)
-        call record_batches(g, list, view)
+        box = [0, 0, g%width, g%height]
+        if (present(areas)) box = [minval(areas(1, :)), minval(areas(2, :)), &
+            maxval(areas(1, :) + areas(3, :)), maxval(areas(2, :) + areas(4, :))]
+        call record_batches(g, list, view, box)
         if (g%window) then
             call barrier(g, image, LAYOUT_COLOR, LAYOUT_PRESENT, ACCESS_COLOR_WRITE, 0, &
                 STAGE_COLOR_OUTPUT, STAGE_BOTTOM)
         else
             call barrier(g, image, LAYOUT_COLOR, LAYOUT_TRANSFER_SRC, ACCESS_COLOR_WRITE, &
                 ACCESS_TRANSFER_READ, STAGE_COLOR_OUTPUT, STAGE_TRANSFER)
-            call vkCmdCopyImageToBuffer(g%cmd, image, LAYOUT_TRANSFER_SRC, g%readback%buffer, &
-                1_c_int32_t, VkBufferImageCopy(image_extent=VkExtent3D(g%width, g%height, 1)))
+            if (present(areas)) then
+                do k = 1, size(areas, 2)
+                    call keep(areas(:, k))
+                end do
+            else
+                call keep(box)
+            end if
         end if
         if (vkEndCommandBuffer(g%cmd) /= VK_SUCCESS) return
         buffers(1) = g%cmd
@@ -940,16 +998,32 @@ contains
         ok = .true.
         if (.not. g%window) return
         chain = g%swapchain
-        present%wait_count = 1
-        present%waits = c_loc(signal_sem)
-        present%swapchain_count = 1
-        present%swapchains = c_loc(chain)
-        present%indices = c_loc(index)
-        res = vkQueuePresentKHR(g%queue, present)
+        show%wait_count = 1
+        show%waits = c_loc(signal_sem)
+        show%swapchain_count = 1
+        show%swapchains = c_loc(chain)
+        show%indices = c_loc(index)
+        res = vkQueuePresentKHR(g%queue, show)
         if (res == VK_ERROR_OUT_OF_DATE_KHR .or. res == VK_SUBOPTIMAL_KHR) then
             if (create_swapchain(g)) continue
         end if
+    contains
+        subroutine keep(a)
+            integer, intent(in) :: a(4)
+            call vkCmdCopyImageToBuffer(g%cmd, image, LAYOUT_TRANSFER_SRC, g%readback%buffer, 1_c_int32_t, &
+                VkBufferImageCopy(offset=4 * (int(a(2), c_int64_t) * g%width + a(1)), row_length=g%width, &
+                image_offset=VkOffset3D(a(1), a(2), 0), image_extent=VkExtent3D(a(3), a(4), 1)))
+        end subroutine keep
     end function gpu_render
+
+    logical function gpu_finish(g, place) result(ok)
+        !! Waits for the last offscreen frame and tells where its pixels are.
+        !! False when the GPU does not answer within half a second.
+        type(gfx_gpu_t), intent(inout) :: g
+        type(c_ptr), intent(out) :: place
+        place = g%readback%mapped
+        ok = vkWaitForFences(g%device, 1_c_int32_t, g%fence, 1_c_int32_t, 500000000_c_int64_t) == VK_SUCCESS
+    end function gpu_finish
 
     logical function write_frame(g, list) result(ok)
         !! The list's shapes, vertices and indices into the frame buffers.
@@ -1001,10 +1075,12 @@ contains
         end do
     end subroutine record_uploads
 
-    subroutine record_batches(g, list, view)
+    subroutine record_batches(g, list, view, box)
+        !! box: x0, y0, x1, y1 of what is drawn.
         type(gfx_gpu_t), intent(inout) :: g
         type(gfx_list_t), intent(in) :: list
         integer(c_int64_t), intent(in) :: view
+        integer, intent(in) :: box(4)
         type(VkRenderingAttachmentInfo), target :: colour
         type(VkRenderingInfo) :: rinfo
         real(c_float), target :: push(12)
@@ -1025,10 +1101,10 @@ contains
         do b = 1, list%nbatches
             associate (bt => list%batches(b))
                 if (bt%count <= 0) cycle
-                x0 = max(0, bt%clip(1))
-                y0 = max(0, bt%clip(2))
-                x1 = min(g%width, bt%clip(1) + bt%clip(3))
-                y1 = min(g%height, bt%clip(2) + bt%clip(4))
+                x0 = max(box(1), bt%clip(1))
+                y0 = max(box(2), bt%clip(2))
+                x1 = min(box(3), bt%clip(1) + bt%clip(3))
+                y1 = min(box(4), bt%clip(2) + bt%clip(4))
                 if (x1 <= x0 .or. y1 <= y0) cycle
                 call vkCmdSetScissor(g%cmd, 0_c_int32_t, 1_c_int32_t, VkRect2D(x0, y0, &
                     VkExtent2D(x1 - x0, y1 - y0)))
