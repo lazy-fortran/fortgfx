@@ -814,11 +814,14 @@ module fortgfx_vulkan
 contains
 
     logical function vk_open_loader()
-        !! Opens the system's Vulkan loader; false when there is none.
+        !! Opens the system's Vulkan loader; false when there is none. A program
+        !! that brings the functions with it sets vkGetInstanceProcAddr before.
 #ifdef FORTGFX_FORTOS
-        vk_open_loader = .false.
+        vk_open_loader = associated(vkGetInstanceProcAddr)
 #else
         type(c_ptr) :: lib
+        vk_open_loader = associated(vkGetInstanceProcAddr)
+        if (vk_open_loader) return
 #ifdef _WIN32
         lib = dlopen("vulkan-1.dll" // c_null_char, 2_c_int)
 #elif defined(__APPLE__)
